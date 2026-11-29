@@ -3,23 +3,13 @@ import {
   DriveFileEntry,
   DriveWorkspaceConfig,
   SheetSyncConfig,
-  TargetPipelineEntry,
 } from "../types/career";
 import {
   extractTextFromDocxBuffer,
   extractTextFromPdfBuffer,
 } from "../utils/documentTextExtractor";
-
-export const DEFAULT_DRIVE_FOLDER_ID = "1_qNXgWdGjZ7JthlrdmSnHr252FBL7DMA";
-
-export function extractDriveFolderId(input: string): string {
-  const trimmed = input.trim();
-  const folderMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]+)/);
-  if (folderMatch) return folderMatch[1];
-  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-  if (idParamMatch) return idParamMatch[1];
-  return trimmed;
-}
+import { clearAccessToken } from "./googleAuth";
+import { LOG_HEADERS, LOG_LAST_COLUMN, parseSheetRows, planSheetPush } from "../utils/sheetRows";
 
 export function extractSpreadsheetId(input: string): string {
   const trimmed = input.trim();
@@ -50,66 +40,13 @@ async function fetchGoogleJson<T>(url: string, accessToken: string, init?: Reque
   }
   if (!res.ok) {
     if (res.status === 401) {
-      throw new Error(
-        "Google Workspace session expired (401). Click Sign Out in the header and Sign in with Google again."
-      );
+      clearAccessToken();
+      throw new Error("Google access expired. Click Reconnect Google and try again.");
     }
     const apiErr = (parsed as { error?: { message?: string } } | null)?.error?.message;
     throw new Error(apiErr || `Google API error (${res.status})`);
   }
   return (parsed ?? {}) as T;
-}
-
-export async function listDriveFolderFiles(
-  accessToken: string,
-  folderId: string
-): Promise<DriveFileEntry[]> {
-  const query = `'${folderId}' in parents and trashed = false`;
-  const params = new URLSearchParams({
-    q: query,
-    fields: "files(id,name,mimeType,modifiedTime,size,webViewLink)",
-    pageSize: "100",
-    orderBy: "modifiedTime desc",
-    supportsAllDrives: "true",
-    includeItemsFromAllDrives: "true",
-  });
-
-  const data = await fetchGoogleJson<{ files?: DriveFileEntry[] }>(
-    `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
-    accessToken
-  );
-
-  const rootFiles = data.files || [];
-  const folders = rootFiles.filter(
-    (f) => f.mimeType === "application/vnd.google-apps.folder"
-  );
-  const directFiles = rootFiles.filter(
-    (f) => f.mimeType !== "application/vnd.google-apps.folder"
-  );
-
-  // Also check 1 level of subfolders so organized CVs/Notes folders are discovered
-  const nestedResults: DriveFileEntry[] = [...directFiles];
-  for (const sub of folders.slice(0, 6)) {
-    const subQuery = `'${sub.id}' in parents and trashed = false`;
-    const subParams = new URLSearchParams({
-      q: subQuery,
-      fields: "files(id,name,mimeType,modifiedTime,size,webViewLink)",
-      pageSize: "50",
-      supportsAllDrives: "true",
-      includeItemsFromAllDrives: "true",
-    });
-    const subData = await fetchGoogleJson<{ files?: DriveFileEntry[] }>(
-      `https://www.googleapis.com/drive/v3/files?${subParams.toString()}`,
-      accessToken
-    );
-    for (const sf of subData.files || []) {
-      if (sf.mimeType !== "application/vnd.google-apps.folder") {
-        nestedResults.push({ ...sf, folderName: sub.name });
-      }
-    }
-  }
-
-  return nestedResults;
 }
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -345,177 +282,77 @@ async function ensureTabsExist(
   );
 }
 
+function quoteTab(tab: string): string {
+  return `'${tab.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Non-destructive push of the Applications Log tab: updates matching rows in
+ * place, appends new ones, never clears the sheet and never touches the
+ * pipeline tab. Values are written RAW so text such as "=IMPORTXML(...)"
+ * scraped from job pages can never run as a formula.
+ */
 export async function pushTrackerToSheet(
   accessToken: string,
   spreadsheetId: string,
-  pipelineTab: string,
   logTab: string,
-  pipeline: TargetPipelineEntry[],
   applications: ApplicationLogEntry[]
-): Promise<void> {
-  await ensureTabsExist(accessToken, spreadsheetId, [pipelineTab, logTab]);
-
-  const pipelineRows: (string | number)[][] = [
-    [
-      "Verification Status",
-      "Company",
-      "Role",
-      "Match Score",
-      "Location",
-      "Salary",
-      "CV Version Used",
-      "Application Method",
-      "Target Contact / Recruiter",
-      "Outreach Status",
-      "Next Action Date",
-      "Next Action",
-      "Application Link",
-      "Notes",
-    ],
-    ...pipeline.map((p) => [
-      p.verificationStatus,
-      p.company,
-      p.role,
-      p.matchScore,
-      p.location,
-      p.salary,
-      p.cvVersion,
-      p.applicationMethod,
-      p.targetContact,
-      p.outreachStatus,
-      p.nextActionDate,
-      p.nextAction,
-      p.applicationLink,
-      p.notes,
-    ]),
-  ];
-
-  const logRows: string[][] = [
-    [
-      "Role",
-      "Company",
-      "Location",
-      "Site link",
-      "Application Deadline",
-      "Submission Date",
-      "Status",
-      "Notes",
-      "Company Profile",
-      "Source",
-      "other links",
-      "interview-prep",
-    ],
-    ...applications.map((a) => [
-      a.role,
-      a.company,
-      a.location,
-      a.siteLink,
-      a.deadline,
-      a.submissionDate,
-      a.status,
-      a.notes,
-      a.companyProfile,
-      a.source,
-      a.otherLinks,
-      a.interviewPrep,
-    ]),
-  ];
-
-  // Clear existing ranges first so deleted rows don't linger
-  await fetchGoogleJson(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
-    accessToken,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ranges: [`'${pipelineTab}'!A:Z`, `'${logTab}'!A:Z`],
-      }),
-    }
+): Promise<{ updated: number; appended: number }> {
+  await ensureTabsExist(accessToken, spreadsheetId, [logTab]);
+  const tab = quoteTab(logTab);
+  const current = await fetchGoogleJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${tab}!A1:${LOG_LAST_COLUMN}5000`
+    )}`,
+    accessToken
   );
+  const plan = planSheetPush(current.values || [], applications);
 
-  await fetchGoogleJson(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-    accessToken,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        valueInputOption: "USER_ENTERED",
-        data: [
-          { range: `'${pipelineTab}'!A1`, values: pipelineRows },
-          { range: `'${logTab}'!A1`, values: logRows },
-        ],
-      }),
-    }
-  );
+  const data: Array<{ range: string; values: string[][] }> = [];
+  if (plan.writeHeader) data.push({ range: `${tab}!A1:${LOG_LAST_COLUMN}1`, values: [[...LOG_HEADERS]] });
+  for (const u of plan.updates) {
+    data.push({ range: `${tab}!A${u.rowNumber}:${LOG_LAST_COLUMN}${u.rowNumber}`, values: [u.values] });
+  }
+  if (data.length > 0) {
+    await fetchGoogleJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      accessToken,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ valueInputOption: "RAW", data }),
+      }
+    );
+  }
+  if (plan.appends.length > 0) {
+    await fetchGoogleJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${tab}!A1`
+      )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      accessToken,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ values: plan.appends }),
+      }
+    );
+  }
+  return { updated: plan.updates.length, appended: plan.appends.length };
 }
 
+/** Reads the Applications Log tab. Row ids come from the ID column (or a stable fingerprint). */
 export async function pullTrackerFromSheet(
   accessToken: string,
   spreadsheetId: string,
-  pipelineTab: string,
   logTab: string
-): Promise<{
-  pipeline: TargetPipelineEntry[];
-  applications: ApplicationLogEntry[];
-}> {
-  const ranges = [
-    `ranges=${encodeURIComponent(`'${pipelineTab}'!A1:N500`)}`,
-    `ranges=${encodeURIComponent(`'${logTab}'!A1:L1000`)}`,
-  ].join("&");
-
-  const data = await fetchGoogleJson<{
-    valueRanges?: Array<{ values?: string[][] }>;
-  }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${ranges}`,
+): Promise<{ applications: ApplicationLogEntry[] }> {
+  const data = await fetchGoogleJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${quoteTab(logTab)}!A1:${LOG_LAST_COLUMN}5000`
+    )}`,
     accessToken
   );
-
-  const pipelineRaw = data.valueRanges?.[0]?.values || [];
-  const logRaw = data.valueRanges?.[1]?.values || [];
-
-  const pipeline: TargetPipelineEntry[] = pipelineRaw
-    .slice(1)
-    .filter((r) => r.some((c) => (c || "").trim() !== ""))
-    .map((r, idx) => ({
-      id: `sheet-pipe-${idx}`,
-      verificationStatus: (r[0] || "").trim(),
-      company: (r[1] || "").trim(),
-      role: (r[2] || "").trim(),
-      matchScore: Number.parseInt((r[3] || "0").trim(), 10) || 0,
-      location: (r[4] || "").trim(),
-      salary: (r[5] || "").trim(),
-      cvVersion: (r[6] || "").trim(),
-      applicationMethod: (r[7] || "").trim(),
-      targetContact: (r[8] || "").trim(),
-      outreachStatus: (r[9] || "").trim(),
-      nextActionDate: (r[10] || "").trim(),
-      nextAction: (r[11] || "").trim(),
-      applicationLink: (r[12] || "").trim(),
-      notes: (r[13] || "").trim(),
-    }));
-
-  const applications: ApplicationLogEntry[] = logRaw
-    .slice(1)
-    .filter((r) => r.some((c) => (c || "").trim() !== ""))
-    .map((r, idx) => ({
-      id: `sheet-app-${idx}`,
-      role: (r[0] || "").trim(),
-      company: (r[1] || "").trim(),
-      location: (r[2] || "").trim(),
-      siteLink: (r[3] || "").trim(),
-      deadline: (r[4] || "").trim(),
-      submissionDate: (r[5] || "").trim(),
-      status: (r[6] || "").trim(),
-      notes: (r[7] || "").trim(),
-      companyProfile: (r[8] || "").trim(),
-      source: (r[9] || "").trim(),
-      otherLinks: (r[10] || "").trim(),
-      interviewPrep: (r[11] || "").trim(),
-    }));
-
-  return { pipeline, applications };
+  return { applications: parseSheetRows(data.values || []) };
 }
 
 async function findDriveItemByName(
@@ -677,14 +514,8 @@ export async function provisionDriveWorkspace(
   } else {
     const createdSheet = await createTrackerSpreadsheet(accessToken, trackerTitle);
     await moveDriveFileToFolder(accessToken, createdSheet.spreadsheetId, trackers.id);
-    await pushTrackerToSheet(
-      accessToken,
-      createdSheet.spreadsheetId,
-      "Target Pipeline",
-      "Applications Log",
-      [],
-      []
-    );
+    // Writes the header row (with the CareerJogger ID column) into the new sheet.
+    await pushTrackerToSheet(accessToken, createdSheet.spreadsheetId, "Applications Log", []);
     sheetConfig = {
       spreadsheetId: createdSheet.spreadsheetId,
       spreadsheetTitle: createdSheet.title,
@@ -911,9 +742,8 @@ export async function exportGoogleDocAsPdf(
   );
   if (!res.ok) {
     if (res.status === 401) {
-      throw new Error(
-        "Google Workspace session expired (401). Sign out and sign in with Google again."
-      );
+      clearAccessToken();
+      throw new Error("Google access expired. Click Reconnect Google and try again.");
     }
     throw new Error(`Failed to export Google Doc to PDF (HTTP ${res.status}).`);
   }
@@ -1050,31 +880,5 @@ export async function appendRowToApplicationSheet(
   logTab: string,
   entry: ApplicationLogEntry
 ): Promise<void> {
-  await ensureTabsExist(accessToken, spreadsheetId, [logTab]);
-  const row = [
-    entry.role,
-    entry.company,
-    entry.location,
-    entry.siteLink,
-    entry.deadline,
-    entry.submissionDate,
-    entry.status,
-    entry.notes,
-    entry.companyProfile,
-    entry.source,
-    entry.otherLinks || [entry.cvDocUrl, entry.coverDocUrl].filter(Boolean).join(" | "),
-    entry.interviewPrep,
-  ];
-  await fetchGoogleJson(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/'${encodeURIComponent(
-      logTab
-    )}'!A1:append?valueInputOption=USER_ENTERED`,
-    accessToken,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values: [row] }),
-    }
-  );
+  await pushTrackerToSheet(accessToken, spreadsheetId, logTab, [entry]);
 }
-

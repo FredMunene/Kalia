@@ -19,6 +19,7 @@ const VIEW_LABELS: Record<WorkspaceView, string> = {
   "master-cv": "Master CV & Fact Vault",
   applications: "My Applications & Tailored Docs",
   extension: "Chrome Extension Setup & Sync",
+  account: "Account, Privacy & Data",
   admin: "Admin Usage & Token Telemetry",
 };
 

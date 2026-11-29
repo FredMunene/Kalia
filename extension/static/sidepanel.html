@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CareerJogger</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <div class="brand">CareerJogger</div>
+      <div id="account" class="meta">Checking account…</div>
+    </div>
+    <button id="refreshBtn" class="btn-sm" type="button" title="Reload facts and rescan this page">Refresh</button>
+  </header>
+
+  <div id="banner" class="banner hidden" role="status"></div>
+
+  <section id="connectView" class="panel-pad hidden">
+    <h1 class="title">Connect your account</h1>
+    <p class="meta">Open CareerJogger in this browser, go to <strong>Extension</strong>, and click <strong>Connect Extension</strong>.</p>
+    <p class="meta">Or create a one-time code there and paste it here:</p>
+    <div class="row">
+      <input id="codeInput" class="input" type="text" autocomplete="off" spellcheck="false" placeholder="One-time connection code" />
+      <button id="codeBtn" class="btn-primary" type="button">Connect</button>
+    </div>
+    <a id="openAppLink" class="link" target="_blank" rel="noreferrer">Open CareerJogger</a>
+  </section>
+
+  <section id="mainView" class="hidden">
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="fill" role="tab" type="button">Fill</button>
+      <button class="tab" data-tab="facts" role="tab" type="button">Facts</button>
+      <button class="tab" data-tab="log" role="tab" type="button">Log</button>
+      <button class="tab" data-tab="settings" role="tab" type="button">Account</button>
+    </nav>
+
+    <section id="tab-fill" class="panel panel-pad active">
+      <div id="accessBox" class="notice hidden">
+        <div id="accessText"></div>
+        <button id="grantBtn" class="btn-primary" type="button">Allow on this site</button>
+      </div>
+      <div class="row">
+        <button id="autofillBtn" class="btn-primary" type="button">Autofill profile</button>
+        <button id="draftAllBtn" class="btn-outline" type="button">Draft all answers</button>
+      </div>
+      <div id="fillStatus" class="meta"></div>
+      <div id="uploads" class="list"></div>
+      <div id="questions" class="list"></div>
+    </section>
+
+    <section id="tab-facts" class="panel panel-pad">
+      <input id="factSearch" class="input" type="search" placeholder="Search facts, metrics, links…" />
+      <div id="factsList" class="list"></div>
+    </section>
+
+    <section id="tab-log" class="panel panel-pad">
+      <label class="label" for="logCompany">Company</label>
+      <input id="logCompany" class="input" type="text" maxlength="200" />
+      <label class="label" for="logRole">Role</label>
+      <input id="logRole" class="input" type="text" maxlength="200" />
+      <label class="label" for="logNotes">Notes</label>
+      <textarea id="logNotes" class="input" rows="3" maxlength="4000"></textarea>
+      <button id="logBtn" class="btn-primary" type="button">Log application</button>
+      <div id="logStatus" class="meta"></div>
+    </section>
+
+    <section id="tab-settings" class="panel panel-pad">
+      <p class="meta">This extension reads your facts from your CareerJogger account when you open it. Nothing is kept after you close the browser except your sign-in.</p>
+      <button id="disconnectBtn" class="btn-outline" type="button">Disconnect this browser</button>
+      <p class="meta small" id="versionText"></p>
+    </section>
+  </section>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

@@ -59,7 +59,6 @@ interface MyApplicationsViewProps {
   onSaveGeneratedDoc: (doc: GeneratedDocumentEntry) => Promise<void>;
   onDeleteGeneratedDoc: (id: string) => Promise<void>;
   onSaveQAsToRole: (roleId: string, qas: SavedQA[]) => Promise<void>;
-  onRecordTokens: (usage?: TokenUsageSummary) => Promise<void>;
   onOpenNewModal: () => void;
 }
 
@@ -121,7 +120,6 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
   onSaveGeneratedDoc,
   onDeleteGeneratedDoc,
   onSaveQAsToRole,
-  onRecordTokens,
   onOpenNewModal,
 }) => {
   const [subTab, setSubTab] = useState<"tracker" | "studio">(initialSubTab);
@@ -415,7 +413,6 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
         usage?: TokenUsageSummary;
       }>("/api/ai/parse-job-url", { url: jobUrl.trim() });
 
-      if (data.usage) await onRecordTokens(data.usage);
 
       if (!data.ok) {
         setStatusMsg(
@@ -477,7 +474,6 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
         profile,
       });
 
-      if (data.usage) await onRecordTokens(data.usage);
 
       if (data.cvDoc) {
         setCvDraft({
@@ -558,7 +554,6 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
         profile,
       });
 
-      if (data.usage) await onRecordTokens(data.usage);
 
       const draftMap = new Map<
         string,

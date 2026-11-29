@@ -1,24 +1,26 @@
-# CareerJogger Firestore Security Specification (Phase 0)
+# CareerJogger Security Specification
 
-## 1. Data Invariants
-1. **Default Deny**: Every unmatched Firestore path is denied for both read and write.
-2. **Strict Owner Isolation**: Every `/users/{userId}` document and subcollection (`/facts`, `/applications`, `/generatedDocs`) is strictly owned by `userId == request.auth.uid` with `request.auth.token.email_verified == true`.
-3. **Master Gate Parent Binding**: Any read/write on subcollections (`facts`, `applications`, `generatedDocs`) validates `ownerId == request.auth.uid` and verifies the parent `/users/{userId}` document exists and belongs to `request.auth.uid` (for single-doc operations; `list` enforces `resource.data.ownerId == request.auth.uid` directly without `get()`/`exists()`).
-4. **No Self-Assigned Roles**: `/users/{userId}` forbids RBAC fields (`role`, `isAdmin`, `admin`). `/admins/{userId}` is immutable from client SDKs except read-only lookup by owner or bootstrapped verified admin (`munene2050gitonga@gmail.com`).
-5. **Strict Key & Size Enforcement**: Every create and update enforces `hasAll` + `hasOnly` allowlisted keys and explicit `.size()` bounds on every string and list.
-6. **Temporal & Ownership Immutability**: `uid`, `ownerId`, `id`, and `createdAt` cannot change after creation; `createdAt == request.time` on create and `updatedAt == request.time` on write.
-7. **Admin Telemetry Isolation**: Only the verified admin (`request.auth.token.email == 'munene2050gitonga@gmail.com' && request.auth.token.email_verified == true`) can list `/userStats`; standard users can only read/write their own `/userStats/{uid}` record.
+Tests: `bun run test:rules` (Firestore emulator, `tests/rules/firestore.rules.spec.ts`) and `bun run test` (server and extension unit tests).
 
-## 2. The "Dirty Dozen" Adversarial Payloads
-1. **Shadow Ghost Field on UserWorkspace Create**: Include `isAdmin: true` in `/users/{uid}` create payload -> `PERMISSION_DENIED` (`hasOnly` rejects).
-2. **Cross-Tenant User Read (`get`)**: Authenticated User B attempts `get(/users/{userA})` -> `PERMISSION_DENIED`.
-3. **Cross-Tenant Fact Write**: User B attempts `create(/users/{userA}/facts/f1)` with `ownerId: userB` -> `PERMISSION_DENIED`.
-4. **Unverified Email Spoof of Admin**: Attacker with `email: "munene2050gitonga@gmail.com"` and `email_verified: false` attempts `list(/userStats)` -> `PERMISSION_DENIED`.
-5. **Non-Admin Telemetry Scrape (`list`)**: Regular verified user attempts `list(/userStats)` without `where("uid", "==", auth.uid)` -> `PERMISSION_DENIED`.
-6. **1MB Poisoned Document ID**: User attempts `create(/users/{uid}/facts/<200-char-invalid-id>)` -> `PERMISSION_DENIED` (`isValidId` regex + max 128 chars rejects).
-7. **Client-Spoofed Timestamp**: User sends `createdAt: Timestamp(1999-01-01)` instead of `serverTimestamp()` -> `PERMISSION_DENIED` (`createdAt == request.time` rejects).
-8. **Immutable Owner Swap on Update**: User updates `/users/{uid}/applications/app1` trying to change `ownerId` -> `PERMISSION_DENIED`.
-9. **Unbounded Array Bomb on `savedQAs`**: User writes 50 items into `savedQAs` array -> `PERMISSION_DENIED` (`size() <= 30` rejects).
-10. **Invalid Enum on `docType`**: User writes `docType: "executable"` on `/users/{uid}/generatedDocs/d1` -> `PERMISSION_DENIED`.
-11. **Negative / Non-Numeric Token Telemetry**: User writes `totalTokensUsed: -500` or `applicationCount: "999"` in `/userStats/{uid}` -> `PERMISSION_DENIED`.
-12. **Privilege Escalation via `/admins/{uid}`**: Authenticated non-admin attempts `setDoc(/admins/{uid}, { uid, email })` -> `PERMISSION_DENIED`.
+## 1. Data invariants (Firestore rules)
+1. **Default deny.** Unmatched paths are denied. `usageDaily` and `extensionPairings` are server-only (Admin SDK).
+2. **Owner isolation.** `/users/{uid}` and its subcollections (`facts`, `applications`, `savedQAs`, `generatedDocs`) require `request.auth.uid == uid` and a verified email. List queries must filter on `ownerId == uid`.
+3. **Strict schemas.** Every create and update enforces allowlisted keys (`hasAll` + `hasOnly`) and size bounds. Saved Q&As are one document each, so every item is validated within the 1,000-expression rule budget.
+4. **Immutable identity and time.** `uid`, `ownerId`, `id` and `createdAt` never change. `createdAt == request.time` on create, and `updatedAt == request.time` on every update.
+5. **No self-assigned roles.** Admin is the `admin` custom claim (granted by `scripts/set-admin.ts`). No email address is trusted by the rules.
+6. **Trusted usage telemetry.** Token counters in `userStats` are written only by the server. Clients may create their record with zero usage and update activity flags. Admins can read but not modify.
+7. **Server-side account deletion.** Clients cannot delete `/users/{uid}`; `/api/account/delete` removes all data after a recent re-authentication.
+
+## 2. API invariants (server.ts)
+- Every AI route verifies the Firebase ID token **with revocation check** and a verified email. It applies a per-user per-minute limit and a daily request and token quota (Firestore), and records usage on the server.
+- CORS allows only the app origin and the configured extension IDs.
+- `parse-job-url` fetches only public addresses: private, loopback, link-local and metadata IPs are blocked, every redirect is re-validated, and size and time are capped.
+- Untrusted page, form and document text is wrapped in `<untrusted_*>` delimiters with a "data, not instructions" rule.
+- Raw upstream errors are never returned to clients.
+
+## 3. Extension invariants
+- Distributed only via the Chrome Web Store. API origin and Firebase project are fixed at build time.
+- No content script is registered. Page code is injected only into the active tab after the user opens the side panel, and per-site access is requested at runtime.
+- The web app talks to the extension only through `externally_connectable` (app origin only). It sends a single-use, 5-minute pairing code, never credentials. The extension exchanges the code for its own revocable Firebase session (`ext` claim).
+- No user data is bundled. Fetched data lives in `chrome.storage.session`, which is cleared when the browser closes.
+- Drafted answers are shown for review and inserted only on click. Writes use client-generated IDs with create-only preconditions, so retries never duplicate.

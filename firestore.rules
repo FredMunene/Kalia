@@ -23,14 +23,15 @@ service cloud.firestore {
       return isVerifiedEmail() && request.auth.uid == userId;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerifiedEmail()
-        && request.auth.token.email == 'munene2050gitonga@gmail.com';
+    // Admins are granted the `admin: true` custom claim by scripts/set-admin.ts
+    // (Admin SDK). No email address is hard-coded in rules or client code.
+    function isAdmin() {
+      return isVerifiedEmail() && request.auth.token.get('admin', false) == true;
     }
 
-    function isAdmin() {
-      return isBootstrappedAdmin()
-        || (isVerifiedEmail() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    // Every update must stamp updatedAt with the server time.
+    function stampsUpdatedAt() {
+      return request.resource.data.updatedAt == request.time;
     }
 
     function isValidId(id) {
@@ -196,22 +197,20 @@ service cloud.firestore {
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
-    function isValidSavedQAs(listVal) {
-      return listVal is list
-        && listVal.size() <= 30
-        && (
-          listVal.size() == 0
-          || (
-            listVal[0] is map
-            && listVal[0].keys().hasAll(['id', 'question', 'answer', 'updatedAt'])
-            && listVal[0].keys().hasOnly(['id', 'question', 'answer', 'citedFactIds', 'updatedAt'])
-            && isStringMax(listVal[0].id, 128)
-            && isStringMax(listVal[0].question, 1000)
-            && isStringMax(listVal[0].answer, 8000)
-            && (!('citedFactIds' in listVal[0]) || (listVal[0].citedFactIds is list && listVal[0].citedFactIds.size() <= 20))
-            && isStringMax(listVal[0].updatedAt, 64)
-          )
-        );
+    // Saved Q&As live in /users/{uid}/savedQAs/{qaId} (one document each) so
+    // every item is validated without hitting the 1000-expression rule limit.
+    // Legacy `savedQAs` arrays on application documents are read-only.
+    function isValidSavedQA(data, qaId) {
+      return data.keys().hasAll(['id', 'ownerId', 'applicationId', 'question', 'answer', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'applicationId', 'question', 'answer', 'citedFactIds', 'createdAt', 'updatedAt'])
+        && data.id == qaId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.applicationId)
+        && data.question is string && data.question.size() >= 1 && data.question.size() <= 1000
+        && isStringMax(data.answer, 8000)
+        && (!('citedFactIds' in data) || (data.citedFactIds is list && data.citedFactIds.size() <= 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidJobApplication(data, applicationId) {
@@ -221,7 +220,7 @@ service cloud.firestore {
           'status', 'cvVersion', 'notes', 'deadline', 'submissionDate',
           'companyProfile', 'source', 'otherLinks', 'interviewPrep',
           'matchScore', 'tokensUsed', 'cvDocId', 'cvDocUrl',
-          'coverDocId', 'coverDocUrl', 'savedQAs', 'createdAt', 'updatedAt'
+          'coverDocId', 'coverDocUrl', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.id == applicationId
@@ -246,7 +245,6 @@ service cloud.firestore {
         && isOptionalStringMax(data, 'cvDocUrl', 1000)
         && isOptionalStringMax(data, 'coverDocId', 256)
         && isOptionalStringMax(data, 'coverDocUrl', 1000)
-        && (!('savedQAs' in data) || isValidSavedQAs(data.savedQAs))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -271,7 +269,6 @@ service cloud.firestore {
         && (!('cvDocUrl' in data) || isStringMax(data.cvDocUrl, 1000))
         && (!('coverDocId' in data) || isStringMax(data.coverDocId, 256))
         && (!('coverDocUrl' in data) || isStringMax(data.coverDocUrl, 1000))
-        && (!('savedQAs' in data) || isValidSavedQAs(data.savedQAs))
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
@@ -369,6 +366,7 @@ service cloud.firestore {
       allow update: if isVerifiedEmail()
         && isValidId(userId)
         && isValidUserWorkspaceUpdate(incoming())
+          && stampsUpdatedAt()
         && isOwner(userId)
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'email', 'profile', 'workspaceConfig',
@@ -394,6 +392,7 @@ service cloud.firestore {
           && isValidId(userId)
           && isValidId(factId)
           && isValidCareerFactUpdate(incoming())
+          && stampsUpdatedAt()
           && isOwner(userId)
           && parentUserExistsAndOwned(userId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -421,6 +420,7 @@ service cloud.firestore {
           && isValidId(userId)
           && isValidId(applicationId)
           && isValidJobApplicationUpdate(incoming())
+          && stampsUpdatedAt()
           && isOwner(userId)
           && parentUserExistsAndOwned(userId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -428,10 +428,32 @@ service cloud.firestore {
             'cvVersion', 'notes', 'deadline', 'submissionDate',
             'companyProfile', 'source', 'otherLinks', 'interviewPrep',
             'matchScore', 'tokensUsed', 'cvDocId', 'cvDocUrl',
-            'coverDocId', 'coverDocUrl', 'savedQAs', 'updatedAt'
+            'coverDocId', 'coverDocUrl', 'updatedAt'
           ]);
 
         allow delete: if isValidId(userId) && isValidId(applicationId) && isOwner(userId) && parentUserExistsAndOwned(userId);
+      }
+
+      match /savedQAs/{qaId} {
+        allow get: if isValidId(userId) && isValidId(qaId) && isOwner(userId);
+        allow list: if isVerifiedEmail() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(qaId)
+          && isOwner(userId)
+          && isValidSavedQA(incoming(), qaId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExistsAndOwned(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(qaId)
+          && isOwner(userId)
+          && isValidSavedQA(incoming(), qaId)
+          && stampsUpdatedAt()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['question', 'answer', 'citedFactIds', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(qaId) && isOwner(userId);
       }
 
       match /generatedDocs/{docId} {
@@ -451,6 +473,7 @@ service cloud.firestore {
           && isValidId(userId)
           && isValidId(docId)
           && isValidGeneratedDocumentUpdate(incoming())
+          && stampsUpdatedAt()
           && isOwner(userId)
           && parentUserExistsAndOwned(userId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -462,41 +485,39 @@ service cloud.firestore {
       }
     }
 
+    // Token counters are written only by the server (Admin SDK) after each
+    // Gemini call. Clients may create their record with zero usage and update
+    // profile/activity flags, but can never change token totals.
     match /userStats/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.uid == request.auth.uid);
+      allow list: if isAdmin() || (isVerifiedEmail() && resource.data.uid == request.auth.uid);
 
       allow create: if isVerifiedEmail()
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserStats(incoming(), userId)
-        && incoming().uid == request.auth.uid
+        && incoming().promptTokens == 0
+        && incoming().outputTokens == 0
+        && incoming().totalTokensUsed == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isVerifiedEmail()
         && isValidId(userId)
+        && isOwner(userId)
         && isValidUserStatsUpdate(incoming())
-        && (isOwner(userId) || isAdmin())
-        && incoming().promptTokens >= existing().promptTokens
-        && incoming().outputTokens >= existing().outputTokens
-        && incoming().totalTokensUsed >= existing().totalTokensUsed
-        && (
-          isAdmin()
-          || incoming().diff(existing()).affectedKeys().hasOnly([
-            'email', 'displayName', 'applicationCount',
-            'masterCvUploaded', 'driveWorkspaceLinked',
-            'promptTokens', 'outputTokens', 'totalTokensUsed', 'updatedAt'
-          ])
-        );
+        && stampsUpdatedAt()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'displayName', 'applicationCount',
+          'masterCvUploaded', 'driveWorkspaceLinked', 'updatedAt'
+        ]);
 
       allow delete: if false;
     }
 
-    match /admins/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isBootstrappedAdmin());
-      allow list: if false;
-      allow create, update, delete: if false;
-    }
+    // Server-only collections (Admin SDK bypasses rules):
+    //   /usageDaily/{uid_day}        per-user daily AI quota buckets
+    //   /extensionPairings/{hash}    single-use extension pairing codes
+    // They fall through to the default deny above.
   }
 }

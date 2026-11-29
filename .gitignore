@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+dist-server/
+dist-extension/
+careerjogger-extension-*.zip
+firestore-debug.log
+firebase-debug.log

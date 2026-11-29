@@ -1,17 +1,21 @@
 {
-  "name": "react-example",
+  "name": "careerjogger",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
-    "build": "vite build",
+    "build": "vite build && bun run build:server",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=dist-server/server.js",
+    "build:extension": "tsx scripts/build-extension.ts",
+    "start": "NODE_ENV=production node dist-server/server.js",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit",
+    "clean": "rm -rf dist dist-server dist-extension careerjogger-extension-*.zip",
+    "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p extension/tsconfig.json",
     "test": "vitest run",
-    "test:coverage": "vitest run --coverage"
+    "test:rules": "firebase emulators:exec --only firestore --project demo-careerjogger \"vitest run --config vitest.rules.config.ts\"",
+    "test:coverage": "vitest run --coverage",
+    "set-admin": "tsx scripts/set-admin.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -32,9 +36,11 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.13",
+    "@types/chrome": "^0.3.7",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
@@ -42,6 +48,7 @@
     "@vitest/coverage-v8": "^5.1.1",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "firebase-tools": "^15.37.0",
     "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

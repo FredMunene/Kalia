@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "CareerJogger — Job Application Autofill",
+  "short_name": "CareerJogger",
+  "version": "3.0.0",
+  "description": "Fill job applications from your verified career facts. Drafts answers for your review, attaches your CV, and logs each application.",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "scripting", "storage", "sidePanel", "identity"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": { "service_worker": "background.js" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "action": { "default_title": "Open CareerJogger" },
+  "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+}

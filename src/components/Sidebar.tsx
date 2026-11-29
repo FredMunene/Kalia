@@ -8,6 +8,7 @@ import {
   Sheet,
   FolderPlus,
   RefreshCw,
+  ShieldCheck,
 } from "lucide-react";
 import {
   DriveWorkspaceConfig,
@@ -53,6 +54,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: "master-cv", label: "Master CV", icon: FileBadge, count: factsCount },
     { id: "applications", label: "My Applications", icon: Briefcase, count: applicationsCount },
     { id: "extension", label: "Extension", icon: Puzzle },
+    { id: "account", label: "Account & Privacy", icon: ShieldCheck },
   ];
 
   if (isAdmin) {

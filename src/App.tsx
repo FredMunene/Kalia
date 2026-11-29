@@ -9,7 +9,6 @@ import {
   ProfileDefaults,
   SavedQA,
   SheetSyncConfig,
-  TokenUsageSummary,
   UserStatsEntry,
   WorkspaceView,
 } from "./types/career";
@@ -20,6 +19,8 @@ import {
   initAuth,
   isAdminUser,
   logout,
+  onAccessTokenChange,
+  requestGoogleAccess,
 } from "./services/googleAuth";
 import {
   batchCreateFactDocs,
@@ -29,6 +30,7 @@ import {
   EMPTY_PROFILE,
   ensureUserWorkspaceDoc,
   recordUserStatsDelta,
+  saveQAsForApplication,
   subscribeToAdminUserStats,
   subscribeToUserWorkspace,
   updateUserWorkspaceFields,
@@ -53,6 +55,7 @@ import { MemoryJoggerDrawer } from "./components/MemoryJoggerDrawer";
 import { SheetSyncModal } from "./components/SheetSyncModal";
 import { NewApplicationModal } from "./components/NewApplicationModal";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { AccountView } from "./components/AccountView";
 
 export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>("master-cv");
@@ -110,9 +113,9 @@ export default function App() {
   // Firebase Auth listener
   useEffect(() => {
     const unsub = initAuth(
-      async (authedUser, token) => {
+      async (authedUser) => {
         setUser(authedUser);
-        setAccessToken(token);
+        setAccessToken(getAccessToken());
         setAuthReady(true);
         try {
           await ensureUserWorkspaceDoc(authedUser);
@@ -135,6 +138,16 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  // Google access tokens expire after ~1 hour; keep UI state in sync.
+  useEffect(() => {
+    const unsub = onAccessTokenChange(setAccessToken);
+    const timer = setInterval(() => setAccessToken(getAccessToken()), 60_000);
+    return () => {
+      unsub();
+      clearInterval(timer);
+    };
+  }, []);
+
   // Subscribe to signed-in user's isolated Firestore workspace
   useEffect(() => {
     if (!user) return;
@@ -147,8 +160,17 @@ export default function App() {
     return () => unsub();
   }, [user]);
 
-  // Admin telemetry subscription (only for verified admin email)
-  const admin = isAdminUser(user);
+  // Admin telemetry subscription (only for users with the `admin` custom claim)
+  const [admin, setAdmin] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    isAdminUser(user).then((v) => {
+      if (!cancelled) setAdmin(v);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
   useEffect(() => {
     if (!admin) return;
     setAdminStatsLoading(true);
@@ -161,7 +183,7 @@ export default function App() {
 
   const handleProvisionWorkspace = useCallback(async () => {
     if (!user) return;
-    const token = accessToken || getAccessToken();
+    const token = getAccessToken();
     if (!token) {
       showToast("Connect Google Drive first to set up your Drive workspace.");
       return;
@@ -241,25 +263,24 @@ export default function App() {
     }
   };
 
+  const handleReconnectGoogle = async () => {
+    setIsLoggingIn(true);
+    setAuthError(null);
+    try {
+      setAccessToken(await requestGoogleAccess());
+      showToast("Reconnected to Google Drive, Docs & Sheets.");
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Google access was not granted.");
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
   const handleLogout = async () => {
     await logout();
     setActiveView("master-cv");
     showToast("Signed out of CareerJogger.");
   };
-
-  const handleRecordTokens = useCallback(
-    async (usage?: TokenUsageSummary) => {
-      if (!user || !usage || !usage.totalTokenCount) return;
-      await recordUserStatsDelta(user.uid, {
-        email: user.email || "",
-        displayName: user.displayName || "",
-        promptTokens: usage.promptTokenCount || 0,
-        outputTokens: usage.candidatesTokenCount || 0,
-        totalTokens: usage.totalTokenCount || 0,
-      });
-    },
-    [user]
-  );
 
   const handleSaveProfile = async (nextProfile: ProfileDefaults) => {
     if (!user) return;
@@ -279,7 +300,20 @@ export default function App() {
 
   const handleAddFacts = async (newFacts: FactItem[]) => {
     if (!user || newFacts.length === 0) return;
-    await batchCreateFactDocs(user.uid, newFacts);
+    // Re-running extraction on the same CV must not duplicate facts.
+    const key = (f: FactItem) => `${f.category}|${f.title.trim().toLowerCase()}`;
+    const existing = new Set(facts.map(key));
+    const fresh = newFacts.filter((f) => {
+      const k = key(f);
+      if (existing.has(k)) return false;
+      existing.add(k);
+      return true;
+    });
+    if (fresh.length === 0) {
+      showToast("No new facts found — everything is already in your vault.");
+      return;
+    }
+    await batchCreateFactDocs(user.uid, fresh);
   };
 
   const handleUpdateFact = async (fact: FactItem) => {
@@ -367,12 +401,7 @@ export default function App() {
     if (!user) return;
     const target = applications.find((a) => a.id === roleId);
     if (!target) return;
-    const existing = target.savedQAs || [];
-    const updated: ApplicationLogEntry = {
-      ...target,
-      savedQAs: [...newQAs, ...existing],
-    };
-    await upsertApplicationDoc(user.uid, updated);
+    await saveQAsForApplication(user.uid, target.id, newQAs);
     showToast("Saved drafted Q&As to role memory.");
   };
 
@@ -391,19 +420,17 @@ export default function App() {
 
   const handleConfirmedPushToSheet = async () => {
     if (!user || !pendingPushConfig) return;
-    const token = accessToken || getAccessToken();
+    const token = getAccessToken();
     if (!token) {
       showToast("Connect Google Drive first to write to Google Sheets.");
       return;
     }
     setPushBusy(true);
     try {
-      await pushTrackerToSheet(
+      const result = await pushTrackerToSheet(
         token,
         pendingPushConfig.spreadsheetId,
-        pendingPushConfig.pipelineTab,
         pendingPushConfig.logTab,
-        [],
         applications
       );
       await handleSetSheetConfig({
@@ -411,7 +438,7 @@ export default function App() {
         lastSyncedAt: new Date().toISOString(),
       });
       setPendingPushConfig(null);
-      showToast(`Synced ${applications.length} application row(s) to Google Sheets.`);
+      showToast(`Google Sheet updated: ${result.updated} row(s) changed, ${result.appended} added.`);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Failed to write to Google Sheet."
@@ -423,30 +450,34 @@ export default function App() {
 
   const handlePullFromSheet = async (cfg: SheetSyncConfig) => {
     if (!user) return;
-    const token = accessToken || getAccessToken();
+    const token = getAccessToken();
     if (!token) throw new Error("Connect Google Drive first.");
-    const data = await pullTrackerFromSheet(
-      token,
-      cfg.spreadsheetId,
-      cfg.pipelineTab,
-      cfg.logTab
-    );
-    for (const appItem of data.applications.slice(0, 100)) {
-      await upsertApplicationDoc(user.uid, appItem);
+    const data = await pullTrackerFromSheet(token, cfg.spreadsheetId, cfg.logTab);
+    const byId = new Map(applications.map((a) => [a.id, a]));
+    let created = 0;
+    let updated = 0;
+    for (const row of data.applications.slice(0, 500)) {
+      const existing = byId.get(row.id);
+      // Only the columns the sheet holds are taken from it; doc links,
+      // match scores and saved answers stay as they are in the workspace.
+      const merged: ApplicationLogEntry = existing ? { ...existing, ...row, savedQAs: undefined } : row;
+      if (existing) {
+        const changed = (Object.keys(row) as (keyof ApplicationLogEntry)[]).some(
+          (k) => (row[k] ?? "") !== (existing[k] ?? "")
+        );
+        if (!changed) continue;
+        updated++;
+      } else {
+        created++;
+      }
+      await upsertApplicationDoc(user.uid, merged);
     }
     await handleSetSheetConfig({
       ...cfg,
       lastSyncedAt: new Date().toISOString(),
     });
-    showToast(`Pulled ${data.applications.length} application(s) from Google Sheet.`);
+    showToast(`Pulled from Google Sheet: ${created} new, ${updated} updated.`);
   };
-
-  const handleMarkExtensionConnected = useCallback(async () => {
-    if (!user) return;
-    await updateUserWorkspaceFields(user.uid, {
-      extensionConnectedAt: new Date().toISOString(),
-    });
-  }, [user]);
 
   if (!authReady) {
     return (
@@ -485,7 +516,7 @@ export default function App() {
         provisioningWorkspace={provisioningWorkspace}
         onOpenSheetModal={() => setSheetModalOpen(true)}
         onProvisionWorkspace={handleProvisionWorkspace}
-        onReconnectDrive={handleLogin}
+        onReconnectDrive={handleReconnectGoogle}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -495,7 +526,7 @@ export default function App() {
           hasGoogleToken={hasGoogleToken}
           isReconnectingDrive={isLoggingIn}
           sheetConfig={sheetConfig}
-          onReconnectDrive={handleLogin}
+          onReconnectDrive={handleReconnectGoogle}
           onLogout={handleLogout}
           onOpenSheetModal={() => setSheetModalOpen(true)}
           onNewApplication={() => setNewAppModalOpen(true)}
@@ -512,7 +543,7 @@ export default function App() {
             <MasterCvView
               accessToken={accessToken}
               hasGoogleToken={hasGoogleToken}
-              onReconnectDrive={handleLogin}
+              onReconnectDrive={handleReconnectGoogle}
               workspace={workspaceConfig}
               sheetConfig={sheetConfig}
               provisioningWorkspace={provisioningWorkspace}
@@ -525,7 +556,6 @@ export default function App() {
               onAddFacts={handleAddFacts}
               onUpdateFact={handleUpdateFact}
               onDeleteFact={handleDeleteFact}
-              onRecordTokens={handleRecordTokens}
             />
           )}
 
@@ -541,7 +571,7 @@ export default function App() {
               provisioningWorkspace={provisioningWorkspace}
               initialStudioRoleId={studioRoleId}
               initialSubTab={studioSubTab}
-              onReconnectDrive={handleLogin}
+              onReconnectDrive={handleReconnectGoogle}
               onProvisionWorkspace={handleProvisionWorkspace}
               onSelectEntry={(item) => setDrawerApp(item)}
               onUpdateApplication={handleUpsertApplication}
@@ -549,7 +579,6 @@ export default function App() {
               onSaveGeneratedDoc={handleSaveGeneratedDoc}
               onDeleteGeneratedDoc={handleDeleteGeneratedDoc}
               onSaveQAsToRole={handleSaveQAsToRole}
-              onRecordTokens={handleRecordTokens}
               onOpenNewModal={() => setNewAppModalOpen(true)}
             />
           )}
@@ -558,10 +587,19 @@ export default function App() {
             <ExtensionConnectView
               profile={profile}
               facts={facts}
-              applications={applications}
               documents={generatedDocs}
               extensionConnectedAt={workspaceData?.extensionConnectedAt}
-              onMarkExtensionConnected={handleMarkExtensionConnected}
+            />
+          )}
+
+          {activeView === "account" && (
+            <AccountView
+              user={user}
+              profile={profile}
+              facts={facts}
+              applications={applications}
+              documents={generatedDocs}
+              onToast={showToast}
             />
           )}
 
@@ -593,7 +631,7 @@ export default function App() {
         onClose={() => setSheetModalOpen(false)}
         needsAuth={!hasGoogleToken}
         accessToken={accessToken}
-        onLogin={handleLogin}
+        onLogin={handleReconnectGoogle}
         sheetConfig={sheetConfig}
         onSetSheetConfig={handleSetSheetConfig}
         onRequestPushToSheet={(cfg) => setPendingPushConfig(cfg)}
@@ -615,8 +653,8 @@ export default function App() {
       {/* Mandatory Confirmation Before Overwriting Google Sheet */}
       <ConfirmDialog
         open={Boolean(pendingPushConfig)}
-        title="Overwrite Google Sheet tabs with workspace data?"
-        description="This will replace the contents of your linked Google Sheet tabs with your current application records."
+        title="Update your Google Sheet from your workspace?"
+        description="Rows that match an application are updated in place and new applications are added at the bottom. Rows you added by hand are left alone, and nothing is deleted."
         details={
           pendingPushConfig
             ? [

@@ -28,8 +28,6 @@ import {
   DocBlock,
   downloadDriveFileForExtraction,
   exportGoogleDocAsPdf,
-  extractDriveFolderId,
-  listDriveFolderFiles,
   overwriteFormattedGoogleDoc,
   uploadSourceFileToDrive,
   upsertDriveJsonFile,
@@ -40,6 +38,7 @@ import {
 } from "../utils/documentTextExtractor";
 import { parsePlainTextLocallyWithoutAi } from "../utils/starterFactsFromCsv";
 import { postJson } from "../utils/safeFetch";
+import { pickDriveFiles } from "../services/googlePicker";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface MasterCvViewProps {
@@ -58,7 +57,6 @@ interface MasterCvViewProps {
   onAddFacts: (newFacts: FactItem[]) => Promise<void>;
   onUpdateFact: (fact: FactItem) => Promise<void>;
   onDeleteFact: (id: string) => Promise<void>;
-  onRecordTokens: (usage?: TokenUsageSummary) => Promise<void>;
 }
 
 const CATEGORIES: FactCategory[] = [
@@ -95,7 +93,6 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
   onAddFacts,
   onUpdateFact,
   onDeleteFact,
-  onRecordTokens,
 }) => {
   const [localProfile, setLocalProfile] = useState<ProfileDefaults>(profile);
   const [profileDirty, setProfileDirty] = useState(false);
@@ -109,11 +106,8 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
 
   const [useAiOnUpload, setUseAiOnUpload] = useState(true);
   const [showPasteBox, setShowPasteBox] = useState(false);
-  const [showDrivePicker, setShowDrivePicker] = useState(false);
   const [pastedText, setPastedText] = useState("");
   const [pastedLabel, setPastedLabel] = useState("Master CV");
-  const [driveFolderInput, setDriveFolderInput] = useState("");
-  const [driveFiles, setDriveFiles] = useState<DriveFileEntry[]>([]);
   const [loadingDrive, setLoadingDrive] = useState(false);
 
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -229,10 +223,6 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
           },
         ],
       });
-
-      if (data.usage) {
-        await onRecordTokens(data.usage);
-      }
 
       if (data.profile) {
         nextProfile = {
@@ -425,7 +415,7 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
     }
   };
 
-  const handleLoadDriveFolder = async () => {
+  const handlePickFromDrive = async () => {
     if (!accessToken) {
       onReconnectDrive();
       return;
@@ -433,15 +423,10 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
     setErrorMsg(null);
     setLoadingDrive(true);
     try {
-      const folderId = driveFolderInput.trim()
-        ? extractDriveFolderId(driveFolderInput)
-        : workspace?.sourcesFolderId || "root";
-      const list = await listDriveFolderFiles(accessToken, folderId);
-      setDriveFiles(list);
+      const picked = await pickDriveFiles(accessToken);
+      if (picked[0]) await handleImportDriveFile(picked[0]);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Failed to list Google Drive files."
-      );
+      setErrorMsg(err instanceof Error ? err.message : "Failed to open Google Drive.");
     } finally {
       setLoadingDrive(false);
     }
@@ -466,7 +451,6 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
         },
         useAi: useAiOnUpload || Boolean(downloaded.base64Data),
       });
-      setShowDrivePicker(false);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to import Drive file."
@@ -755,16 +739,12 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                setShowDrivePicker((v) => !v);
-                if (!showDrivePicker && hasGoogleToken && driveFiles.length === 0) {
-                  handleLoadDriveFolder();
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              onClick={handlePickFromDrive}
+              disabled={loadingDrive}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               <FolderOpen className="h-3.5 w-3.5" />
-              Import from Drive
+              {loadingDrive ? "Opening Drive..." : hasGoogleToken ? "Import from Drive" : "Connect Drive to Import"}
             </button>
           </div>
 
@@ -805,47 +785,6 @@ export const MasterCvView: React.FC<MasterCvViewProps> = ({
                 placeholder="Paste your Master CV text here..."
                 className="w-full rounded border border-slate-300 bg-white px-2.5 py-2 text-xs leading-relaxed text-slate-900"
               />
-            </div>
-          )}
-
-          {showDrivePicker && (
-            <div className="rounded-md border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={driveFolderInput}
-                  onChange={(e) => setDriveFolderInput(e.target.value)}
-                  placeholder="Optional Drive folder URL/ID (defaults to your workspace folder)"
-                  className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={handleLoadDriveFolder}
-                  disabled={loadingDrive}
-                  className="rounded bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-                >
-                  {loadingDrive ? "Loading..." : hasGoogleToken ? "List Files" : "Connect Drive"}
-                </button>
-              </div>
-              {driveFiles.length > 0 && (
-                <div className="max-h-44 divide-y divide-slate-200 overflow-y-auto rounded border border-slate-200 bg-white">
-                  {driveFiles.map((f) => (
-                    <div
-                      key={f.id}
-                      className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                    >
-                      <span className="truncate font-medium text-slate-800">{f.name}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleImportDriveFile(f)}
-                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 shrink-0"
-                      >
-                        Use as Master CV
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
           )}
 

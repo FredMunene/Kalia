@@ -1,4 +1,4 @@
-import { getFirebaseIdToken } from "../services/googleAuth";
+import { getAppCheckHeader, getFirebaseIdToken } from "../services/googleAuth";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -12,6 +12,7 @@ export async function postJson<T = Record<string, unknown>>(
     const idToken = await getFirebaseIdToken();
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      ...(await getAppCheckHeader()),
     };
     if (idToken) {
       headers.Authorization = `Bearer ${idToken}`;

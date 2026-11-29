@@ -23,6 +23,7 @@ import {
   GeneratedDocumentEntry,
   MasterCvMetadata,
   ProfileDefaults,
+  SavedQA,
   SheetSyncConfig,
   UserStatsEntry,
 } from "../types/career";
@@ -93,9 +94,18 @@ export const EMPTY_PROFILE: ProfileDefaults = {
   yearsExperience: "",
 };
 
+/** Random, rules-safe document id created on the client so retries are idempotent. */
+export function newClientId(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().replace(/-/g, "")
+      : Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `${prefix}_${rand}`.slice(0, 120);
+}
+
 function sanitizeDocId(raw: string, fallbackPrefix = "item"): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
-  return cleaned.length > 0 ? cleaned : `${fallbackPrefix}_${Date.now()}`;
+  return cleaned.length > 0 ? cleaned : newClientId(fallbackPrefix);
 }
 
 function clampString(val: string | undefined, maxLen: number): string {
@@ -328,14 +338,6 @@ export async function upsertApplicationDoc(
 ): Promise<{ entry: ApplicationLogEntry; isNew: boolean }> {
   const safeId = sanitizeDocId(entry.id, "app");
   const path = `users/${uid}/applications/${safeId}`;
-  const normalizedQAs = (entry.savedQAs || []).slice(0, 30).map((qa) => ({
-    id: sanitizeDocId(qa.id, "qa"),
-    question: clampString(qa.question, 1000),
-    answer: clampString(qa.answer, 8000),
-    citedFactIds: (qa.citedFactIds || []).slice(0, 20),
-    updatedAt: clampString(qa.updatedAt || new Date().toISOString(), 64),
-  }));
-
   const fields = {
     company: clampString(entry.company, 200),
     role: clampString(entry.role, 200),
@@ -356,7 +358,6 @@ export async function upsertApplicationDoc(
     cvDocUrl: clampString(entry.cvDocUrl, 1000),
     coverDocId: clampString(entry.coverDocId, 256),
     coverDocUrl: clampString(entry.coverDocUrl, 1000),
-    savedQAs: normalizedQAs,
   };
 
   try {
@@ -367,7 +368,7 @@ export async function upsertApplicationDoc(
         ...fields,
         updatedAt: serverTimestamp(),
       });
-      return { entry: { ...entry, id: safeId, savedQAs: normalizedQAs }, isNew: false };
+      return { entry: { ...entry, id: safeId }, isNew: false };
     } else {
       await setDoc(ref, {
         id: safeId,
@@ -376,8 +377,37 @@ export async function upsertApplicationDoc(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      return { entry: { ...entry, id: safeId, savedQAs: normalizedQAs }, isNew: true };
+      return { entry: { ...entry, id: safeId }, isNew: true };
     }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveQAsForApplication(
+  uid: string,
+  applicationId: string,
+  qas: SavedQA[]
+): Promise<void> {
+  const appId = sanitizeDocId(applicationId, "app");
+  const path = `users/${uid}/savedQAs`;
+  if (qas.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    for (const qa of qas.slice(0, 50)) {
+      const qaId = sanitizeDocId(qa.id || newClientId("qa"), "qa");
+      batch.set(doc(db, "users", uid, "savedQAs", qaId), {
+        id: qaId,
+        ownerId: uid,
+        applicationId: appId,
+        question: clampString(qa.question.trim() || "Question", 1000),
+        answer: clampString(qa.answer, 8000),
+        citedFactIds: (qa.citedFactIds || []).slice(0, 20).map((f) => clampString(String(f), 128)),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -442,16 +472,16 @@ export async function deleteGeneratedDocRecord(uid: string, docId: string): Prom
   }
 }
 
+/**
+ * Updates the client-owned activity fields of the user's stats record.
+ * Token usage is recorded by the server after each AI call; clients can't change it.
+ */
 export async function recordUserStatsDelta(
   uid: string,
   delta: {
     email?: string;
     displayName?: string;
-    applicationIncrement?: number;
     applicationCountAbsolute?: number;
-    promptTokens?: number;
-    outputTokens?: number;
-    totalTokens?: number;
     masterCvUploaded?: boolean;
     driveWorkspaceLinked?: boolean;
   }
@@ -461,55 +491,32 @@ export async function recordUserStatsDelta(
   try {
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
-      const addPrompt = Math.max(0, Number(delta.promptTokens || 0));
-      const addOutput = Math.max(0, Number(delta.outputTokens || 0));
-      const addTotal = Math.max(0, Number(delta.totalTokens || addPrompt + addOutput));
-
       if (!snap.exists()) {
-        const initCount =
-          delta.applicationCountAbsolute !== undefined
-            ? Math.max(0, delta.applicationCountAbsolute)
-            : Math.max(0, Number(delta.applicationIncrement || 0));
         tx.set(ref, {
           uid,
           email: clampString(delta.email || auth.currentUser?.email || "", 320),
-          displayName: clampString(
-            delta.displayName || auth.currentUser?.displayName || "Applicant",
-            200
-          ),
-          applicationCount: initCount,
+          displayName: clampString(delta.displayName || auth.currentUser?.displayName || "Applicant", 200),
+          applicationCount: Math.max(0, delta.applicationCountAbsolute || 0),
           masterCvUploaded: Boolean(delta.masterCvUploaded),
           driveWorkspaceLinked: Boolean(delta.driveWorkspaceLinked),
-          promptTokens: addPrompt,
-          outputTokens: addOutput,
-          totalTokensUsed: addTotal,
+          promptTokens: 0,
+          outputTokens: 0,
+          totalTokensUsed: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
         return;
       }
-
       const prev = snap.data();
-      const nextAppCount =
-        delta.applicationCountAbsolute !== undefined
-          ? Math.max(0, delta.applicationCountAbsolute)
-          : Math.max(0, Number(prev.applicationCount || 0) + Number(delta.applicationIncrement || 0));
-
       tx.update(ref, {
         email: clampString(delta.email || prev.email || "", 320),
         displayName: clampString(delta.displayName || prev.displayName || "Applicant", 200),
-        applicationCount: nextAppCount,
-        masterCvUploaded:
-          delta.masterCvUploaded !== undefined
-            ? delta.masterCvUploaded
-            : Boolean(prev.masterCvUploaded),
-        driveWorkspaceLinked:
-          delta.driveWorkspaceLinked !== undefined
-            ? delta.driveWorkspaceLinked
-            : Boolean(prev.driveWorkspaceLinked),
-        promptTokens: Number(prev.promptTokens || 0) + addPrompt,
-        outputTokens: Number(prev.outputTokens || 0) + addOutput,
-        totalTokensUsed: Number(prev.totalTokensUsed || 0) + addTotal,
+        applicationCount:
+          delta.applicationCountAbsolute !== undefined
+            ? Math.max(0, delta.applicationCountAbsolute)
+            : Number(prev.applicationCount || 0),
+        masterCvUploaded: delta.masterCvUploaded ?? Boolean(prev.masterCvUploaded),
+        driveWorkspaceLinked: delta.driveWorkspaceLinked ?? Boolean(prev.driveWorkspaceLinked),
         updatedAt: serverTimestamp(),
       });
     });
@@ -590,6 +597,14 @@ export function subscribeToUserWorkspace(
     collection(db, "users", uid, "applications"),
     where("ownerId", "==", uid)
   );
+  let latestApps: ApplicationLogEntry[] = [];
+  let latestQAs = new Map<string, SavedQA[]>();
+  const emitApplications = () => {
+    callbacks.onApplications(
+      latestApps.map((a) => ({ ...a, savedQAs: [...(latestQAs.get(a.id) || []), ...(a.savedQAs || [])] }))
+    );
+  };
+
   const unsubApps = onSnapshot(
     appsQuery,
     (snap) => {
@@ -616,13 +631,42 @@ export function subscribeToUserWorkspace(
           cvDocUrl: data.cvDocUrl || "",
           coverDocId: data.coverDocId || "",
           coverDocUrl: data.coverDocUrl || "",
+          // Legacy inline array (read-only); new Q&As come from the savedQAs subcollection.
           savedQAs: Array.isArray(data.savedQAs) ? data.savedQAs : [],
         };
       });
-      callbacks.onApplications(items);
+      latestApps = items;
+      emitApplications();
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, appsPath);
+    }
+  );
+
+  const qasQuery = query(collection(db, "users", uid, "savedQAs"), where("ownerId", "==", uid));
+  const unsubQAs = onSnapshot(
+    qasQuery,
+    (snap) => {
+      const byApp = new Map<string, SavedQA[]>();
+      for (const d of snap.docs) {
+        const data = d.data();
+        const ts = data.updatedAt as Timestamp | undefined;
+        const list = byApp.get(data.applicationId) || [];
+        list.push({
+          id: data.id || d.id,
+          question: data.question || "",
+          answer: data.answer || "",
+          citedFactIds: Array.isArray(data.citedFactIds) ? data.citedFactIds : [],
+          updatedAt: ts?.toDate ? ts.toDate().toISOString() : new Date().toISOString(),
+        });
+        byApp.set(data.applicationId, list);
+      }
+      for (const list of byApp.values()) list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      latestQAs = byApp;
+      emitApplications();
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, `users/${uid}/savedQAs`);
     }
   );
 
@@ -661,6 +705,7 @@ export function subscribeToUserWorkspace(
     unsubUser();
     unsubFacts();
     unsubApps();
+    unsubQAs();
     unsubDocs();
   };
 }

@@ -192,4 +192,5 @@ export type WorkspaceView =
   | "master-cv"
   | "applications"
   | "extension"
+  | "account"
   | "admin";
