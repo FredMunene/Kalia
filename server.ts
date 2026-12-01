@@ -64,11 +64,20 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 function extractUsageSummary(response: {
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    toolUsePromptTokenCount?: number;
+    totalTokenCount?: number;
+  };
 }) {
-  const promptTokenCount = Number(response.usageMetadata?.promptTokenCount || 0);
-  const candidatesTokenCount = Number(response.usageMetadata?.candidatesTokenCount || 0);
-  const totalTokenCount = Number(response.usageMetadata?.totalTokenCount || promptTokenCount + candidatesTokenCount);
+  const meta = response.usageMetadata || {};
+  // Thinking tokens are billed at the output rate and tool-use prompt tokens at
+  // the input rate, but neither is included in prompt/candidates counts.
+  const promptTokenCount = Number(meta.promptTokenCount || 0) + Number(meta.toolUsePromptTokenCount || 0);
+  const candidatesTokenCount = Number(meta.candidatesTokenCount || 0) + Number(meta.thoughtsTokenCount || 0);
+  const totalTokenCount = Math.max(Number(meta.totalTokenCount || 0), promptTokenCount + candidatesTokenCount);
   return { promptTokenCount, candidatesTokenCount, totalTokenCount };
 }
 
@@ -205,14 +214,14 @@ function aiRoute(handler: AiHandler): express.RequestHandler {
       checkExtensionVersion(req, caller);
       aiLimiter.take(caller.uid);
       const ai = getGeminiClient();
-      await ledger.reserve(caller.uid);
+      const usageDay = await ledger.reserve(caller.uid);
       const result = await handler({ req, caller, ai, signal: controller.signal });
       if ("early" in result) {
         return res.json(result.early);
       }
       if (result.usage) {
         await ledger
-          .record(caller.uid, result.usage, { email: caller.email, displayName: caller.displayName }, result.model || PRIMARY_MODEL)
+          .record(caller.uid, result.usage, { email: caller.email, displayName: caller.displayName }, result.model || PRIMARY_MODEL, usageDay)
           .catch((e) => console.error("[usage] failed to record usage:", e));
       }
       return res.json({ ...result.body, usage: result.usage });
@@ -285,11 +294,15 @@ async function startServer() {
     res.json({ ok: true, minExtensionVersion: serverConfig.minExtensionVersion });
   });
 
+  // Building the report reads every usage bucket in the window; cache briefly.
+  const costReportCache = new Map<number, { at: number; body: unknown }>();
   app.get("/api/admin/cost-report", asyncRoute(async (req, res) => {
     const caller = await verifyCaller(req, authDeps);
     if (caller.token.admin !== true) throw new HttpError(403, "Admin access required.", "ADMIN_REQUIRED");
     const requestedDays = Number.parseInt(String(req.query.days || "30"), 10);
     const days = Number.isFinite(requestedDays) ? Math.max(1, Math.min(90, requestedDays)) : 30;
+    const cached = costReportCache.get(days);
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) return res.json(cached.body);
     const end = new Date();
     const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate() - (days - 1)));
     const toDay = end.toISOString().slice(0, 10).replace(/-/g, "");
@@ -301,10 +314,12 @@ async function startServer() {
     const fx = Number(process.env.USD_TO_KES_RATE || "130.14");
     const fxUsdToKes = Number.isFinite(fx) && fx > 0 ? fx : 130.14;
     const fxAsOf = process.env.USD_TO_KES_RATE_AS_OF || "2026-11-26";
-    return res.json(buildCostReport(
+    const report = buildCostReport(
       snapshot.docs.map((doc) => doc.data() as DailyUsageDocument),
       { fromDay, toDay, days, fxUsdToKes, fxAsOf, rates: parseModelRates(process.env.GEMINI_MODEL_RATES_JSON) }
-    ));
+    );
+    costReportCache.set(days, { at: Date.now(), body: report });
+    return res.json(report);
   }));
 
   // ---------------------------------------------------------------- AI routes

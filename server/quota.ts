@@ -77,8 +77,10 @@ export class UsageLedger {
     return this.db.collection("usageDaily").doc(`${uid}_${day}`);
   }
 
-  async reserve(uid: string): Promise<void> {
-    const ref = this.dailyRef(uid);
+  /** Returns the UTC day key of the bucket that was charged; pass it to `record`. */
+  async reserve(uid: string): Promise<string> {
+    const day = utcDayKey();
+    const ref = this.dailyRef(uid, day);
     await this.db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       const data = snap.exists ? snap.data() || {} : {};
@@ -100,7 +102,7 @@ export class UsageLedger {
         ref,
         {
           uid,
-          day: utcDayKey(),
+          day,
           requests: FieldValue.increment(1),
           updatedAt: FieldValue.serverTimestamp(),
           // Lets a Firestore TTL policy on `expireAt` clean up old buckets.
@@ -109,13 +111,15 @@ export class UsageLedger {
         { merge: true }
       );
     });
+    return day;
   }
 
   async record(
     uid: string,
     usage: UsageDelta,
     profile: { email?: string; displayName?: string },
-    model: string
+    model: string,
+    day: string = utcDayKey()
   ) {
     const prompt = Math.max(0, Math.floor(usage.promptTokenCount || 0));
     const output = Math.max(0, Math.floor(usage.candidatesTokenCount || 0));
@@ -123,8 +127,13 @@ export class UsageLedger {
     if (total === 0) return;
 
     const modelKey = model.replace(/^models\//, "").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
-    await this.dailyRef(uid).set(
+    await this.dailyRef(uid, day).set(
       {
+        // Repeated so the bucket stays queryable, deletable and TTL-able even
+        // if it was somehow not created by reserve().
+        uid,
+        day,
+        expireAt: new Date(Date.now() + 35 * 24 * 3600 * 1000),
         promptTokens: FieldValue.increment(prompt),
         outputTokens: FieldValue.increment(output),
         totalTokens: FieldValue.increment(total),

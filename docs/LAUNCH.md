@@ -201,3 +201,5 @@ CI (`.github/workflows/ci.yml`) runs type checks, unit tests, the builds, and th
 | Production domain | `careerjogger.gitongacode.co.ke` (DNS not working yet: Cloudflare refuses queries for the zone) |
 | Hosting | Cloud Run (`Dockerfile`), waiting on billing |
 | OAuth verification and store submission | Waiting on the production domain and privacy policy URL |
+
+**Before publishing `public/privacy.html`:** it states that daily usage counters are deleted after 35 days and that Gemini data is not used for training. Both hold only once (1) billing is active on the project that owns the Gemini API key (the paid tier; the free tier may use data to improve Google products) and (2) the `usageDaily.expireAt` TTL policy is enabled. Do not submit the policy URL to the Chrome Web Store or to OAuth verification until both are true.

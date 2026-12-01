@@ -16,6 +16,7 @@ interface CostReport {
   fromDay: string;
   toDay: string;
   days: number;
+  daysWithData?: number;
   fxUsdToKes: number;
   fxAsOf: string;
   totals: {
@@ -57,8 +58,11 @@ export const AdminCostReport: React.FC = () => {
           headers: { Authorization: `Bearer ${token}`, ...(await getAppCheckHeader()) },
           cache: "no-store",
         });
-        const body = await response.json();
-        if (!response.ok) throw new Error(typeof body?.error === "string" ? body.error : `Report failed (HTTP ${response.status}).`);
+        const isJson = (response.headers.get("content-type") || "").includes("application/json");
+        const body = isJson ? await response.json().catch(() => null) : null;
+        if (!response.ok || !body) {
+          throw new Error(typeof body?.error === "string" ? body.error : `Report failed (HTTP ${response.status}).`);
+        }
         if (!cancelled) setReport(body as CostReport);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : "Could not load the cost report.");
@@ -74,10 +78,10 @@ export const AdminCostReport: React.FC = () => {
     const fee = Math.min(99, Math.max(0, Number(paymentFeePercent) || 0)) / 100;
     const margin = Math.min(99, Math.max(0, targetMarginPercent)) / 100;
     const denominator = 1 - fee - margin;
-    const hasFee = paymentFeePercent.trim() !== "";
-    const suggestedPrice = denominator > 0 && hasFee ? cost / denominator : null;
+    // An empty fee field means 0%.
+    const suggestedPrice = denominator > 0 ? cost / denominator : null;
     const currentPrice = Math.max(0, Number(monthlyPriceKes) || 0);
-    const grossMargin = currentPrice > 0 && hasFee ? ((currentPrice * (1 - fee) - cost) / currentPrice) * 100 : null;
+    const grossMargin = currentPrice > 0 ? ((currentPrice * (1 - fee) - cost) / currentPrice) * 100 : null;
     return { suggestedPrice, grossMargin };
   }, [report, monthlyPriceKes, paymentFeePercent, targetMarginPercent]);
 

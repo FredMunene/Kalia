@@ -28,6 +28,8 @@ export interface CostReport {
   fromDay: string;
   toDay: string;
   days: number;
+  /** Distinct days in the window that have usage data (used for monthly scaling). */
+  daysWithData: number;
   fxUsdToKes: number;
   fxAsOf: string;
   totals: {
@@ -90,9 +92,11 @@ export function buildCostReport(
   let totalTokens = 0;
   let unpricedTokens = 0;
   const activeUsers = new Set<string>();
+  const daysSeen = new Set<string>();
 
   for (const row of rows) {
     const date = keyDay(row.day);
+    if (date) daysSeen.add(date);
     const models = row.modelUsage || {};
     if (!Object.keys(models).length) {
       const legacyPrompt = Math.max(0, Number(row.promptTokens || 0));
@@ -105,6 +109,15 @@ export function buildCostReport(
     }
 
     activeUsers.add(String((row as DailyUsageDocument & { uid?: string }).uid || ""));
+    // On the day per-model tracking was deployed a bucket can hold earlier,
+    // unattributed totals as well; count the remainder as unpriced.
+    const attributed = Object.values(models).reduce(
+      (sum, usage) => sum + Math.max(0, Number(usage.promptTokens || 0)) + Math.max(0, Number(usage.outputTokens || 0)),
+      0
+    );
+    const unattributed = Math.max(0, Number(row.totalTokens || 0) - attributed);
+    totalTokens += unattributed;
+    unpricedTokens += unattributed;
     for (const [model, usage] of Object.entries(models)) {
       const input = Math.max(0, Number(usage.promptTokens || 0));
       const output = Math.max(0, Number(usage.outputTokens || 0));
@@ -149,10 +162,14 @@ export function buildCostReport(
   })).sort((a, b) => b.costUsd - a.costUsd);
   const costUsd = models.reduce((sum, row) => sum + row.costUsd, 0);
   const costKes = costUsd * options.fxUsdToKes;
+  // Scale by days that actually have data: buckets expire after 35 days and
+  // tracking may be younger than the requested window.
+  const daysWithData = Math.max(1, Math.min(options.days, daysSeen.size || options.days));
   return {
     fromDay: options.fromDay,
     toDay: options.toDay,
     days: options.days,
+    daysWithData,
     fxUsdToKes: options.fxUsdToKes,
     fxAsOf: options.fxAsOf,
     totals: {
@@ -164,7 +181,7 @@ export function buildCostReport(
       unpricedTokens,
       activeUsers: activeUsers.size,
       costPerActiveUserKes: activeUsers.size ? costKes / activeUsers.size : 0,
-      monthlyCostPerActiveUserKes: activeUsers.size ? costKes / activeUsers.size * 30 / options.days : 0,
+      monthlyCostPerActiveUserKes: activeUsers.size ? costKes / activeUsers.size * 30 / daysWithData : 0,
     },
     models,
   };

@@ -14,6 +14,7 @@ RUN bun install --frozen-lockfile --production
 FROM node:22-slim
 WORKDIR /app
 ENV NODE_ENV=production
+ENV PORT=8080
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/dist-server ./dist-server
