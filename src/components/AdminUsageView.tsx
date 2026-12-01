@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Search, ShieldCheck, CheckCircle2, Clock } from "lucide-react";
 import { UserStatsEntry } from "../types/career";
+import { AdminCostReport } from "./AdminCostReport";
 
 interface AdminUsageViewProps {
   stats: UserStatsEntry[];
@@ -42,6 +43,7 @@ export const AdminUsageView: React.FC<AdminUsageViewProps> = ({
 
   return (
     <div className="space-y-6">
+      <AdminCostReport />
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
         <div>
           <div className="flex items-center gap-2 text-xs font-medium text-emerald-700">

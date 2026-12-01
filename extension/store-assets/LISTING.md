@@ -36,7 +36,9 @@ CareerJogger is made by Fretammy Technologies.
 - Small promo tile: promo-small-440x280.png
 - Marquee promo tile (optional): promo-marquee-1400x560.png
 - Official URL: select it once the domain is verified in Google Search Console
-- Homepage URL / Support URL: the production app URL / a support page or contact page
+- Homepage URL: https://careerjogger.gitongacode.co.ke
+- Privacy policy URL (Privacy tab): https://careerjogger.gitongacode.co.ke/privacy.html
+- Support URL: mailto: your support email
 - Mature content: No
 
 All people, companies and data in the screenshots are fictional. Regenerate the screenshots from extension/store-assets/src/*.html if the UI changes.
