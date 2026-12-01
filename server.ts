@@ -13,6 +13,7 @@ import { allowedCorsOrigins, readFirebaseConfig, serverConfig } from "./server/c
 import { HttpError, verifyCaller, versionAtLeast, type CallerIdentity } from "./server/auth";
 import { MinuteRateLimiter, QuotaExceededError, UsageLedger } from "./server/quota";
 import { AccountService } from "./server/account";
+import { buildCostReport, parseModelRates, type DailyUsageDocument } from "./server/costs";
 import { BlockedUrlError, fetchPublicPage } from "./server/ssrf";
 import {
   clampFacts,
@@ -89,15 +90,19 @@ async function generateWithResilience(
   params: { contents: GenerateParams["contents"]; config: NonNullable<GenerateParams["config"]> },
   signal: AbortSignal
 ) {
+  const run = async (model: string) => ({
+    response: await ai.models.generateContent({
+      model,
+      contents: params.contents,
+      config: { ...params.config, abortSignal: signal },
+    }),
+    model,
+  });
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (signal.aborted) break;
     try {
-      return await ai.models.generateContent({
-        model: PRIMARY_MODEL,
-        contents: params.contents,
-        config: { ...params.config, abortSignal: signal },
-      });
+      return await run(PRIMARY_MODEL);
     } catch (err) {
       lastError = err;
       console.warn(`[Gemini] ${PRIMARY_MODEL} attempt ${attempt + 1} failed:`, err instanceof Error ? err.message : err);
@@ -107,11 +112,14 @@ async function generateWithResilience(
   }
   if (!signal.aborted && isTransientError(lastError)) {
     const { thinkingConfig: _drop, ...fallbackConfig } = params.config;
-    return await ai.models.generateContent({
+    return {
+      response: await ai.models.generateContent({
+        model: FALLBACK_MODEL,
+        contents: params.contents,
+        config: { ...fallbackConfig, abortSignal: signal },
+      }),
       model: FALLBACK_MODEL,
-      contents: params.contents,
-      config: { ...fallbackConfig, abortSignal: signal },
-    });
+    };
   }
   throw lastError ?? new HttpError(504, "The AI request timed out. Please retry.", "AI_TIMEOUT");
 }
@@ -182,7 +190,7 @@ type AiHandler = (ctx: {
   caller: CallerIdentity;
   ai: GoogleGenAI;
   signal: AbortSignal;
-}) => Promise<{ body: Record<string, unknown>; usage?: ReturnType<typeof extractUsageSummary> } | { early: Record<string, unknown> }>;
+}) => Promise<{ body: Record<string, unknown>; usage?: ReturnType<typeof extractUsageSummary>; model?: string } | { early: Record<string, unknown> }>;
 
 function aiRoute(handler: AiHandler): express.RequestHandler {
   return async (req, res) => {
@@ -204,7 +212,7 @@ function aiRoute(handler: AiHandler): express.RequestHandler {
       }
       if (result.usage) {
         await ledger
-          .record(caller.uid, result.usage, { email: caller.email, displayName: caller.displayName })
+          .record(caller.uid, result.usage, { email: caller.email, displayName: caller.displayName }, result.model || PRIMARY_MODEL)
           .catch((e) => console.error("[usage] failed to record usage:", e));
       }
       return res.json({ ...result.body, usage: result.usage });
@@ -277,6 +285,28 @@ async function startServer() {
     res.json({ ok: true, minExtensionVersion: serverConfig.minExtensionVersion });
   });
 
+  app.get("/api/admin/cost-report", asyncRoute(async (req, res) => {
+    const caller = await verifyCaller(req, authDeps);
+    if (caller.token.admin !== true) throw new HttpError(403, "Admin access required.", "ADMIN_REQUIRED");
+    const requestedDays = Number.parseInt(String(req.query.days || "30"), 10);
+    const days = Number.isFinite(requestedDays) ? Math.max(1, Math.min(90, requestedDays)) : 30;
+    const end = new Date();
+    const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate() - (days - 1)));
+    const toDay = end.toISOString().slice(0, 10).replace(/-/g, "");
+    const fromDay = start.toISOString().slice(0, 10).replace(/-/g, "");
+    const snapshot = await adminDb.collection("usageDaily")
+      .where("day", ">=", fromDay)
+      .where("day", "<=", toDay)
+      .get();
+    const fx = Number(process.env.USD_TO_KES_RATE || "130.14");
+    const fxUsdToKes = Number.isFinite(fx) && fx > 0 ? fx : 130.14;
+    const fxAsOf = process.env.USD_TO_KES_RATE_AS_OF || "2026-11-26";
+    return res.json(buildCostReport(
+      snapshot.docs.map((doc) => doc.data() as DailyUsageDocument),
+      { fromDay, toDay, days, fxUsdToKes, fxAsOf, rates: parseModelRates(process.env.GEMINI_MODEL_RATES_JSON) }
+    ));
+  }));
+
   // ---------------------------------------------------------------- AI routes
   app.post(
     "/api/ai/extract-facts",
@@ -317,7 +347,7 @@ async function startServer() {
         }
       }
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: { parts },
@@ -363,7 +393,7 @@ async function startServer() {
         },
         signal
       );
-      return { body: safeParseModelJson(response.text), usage: extractUsageSummary(response) };
+      return { body: safeParseModelJson(generated.response.text), usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -406,7 +436,7 @@ async function startServer() {
         untrusted("form_questions", JSON.stringify(questions, null, 2)),
       ].join("\n");
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: prompt,
@@ -435,7 +465,7 @@ async function startServer() {
         },
         signal
       );
-      return { body: safeParseModelJson(response.text), usage: extractUsageSummary(response) };
+      return { body: safeParseModelJson(generated.response.text), usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -479,7 +509,7 @@ async function startServer() {
         };
       }
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: [
@@ -505,7 +535,7 @@ async function startServer() {
         },
         signal
       );
-      return { body: { ok: true, ...safeParseModelJson(response.text) }, usage: extractUsageSummary(response) };
+      return { body: { ok: true, ...safeParseModelJson(generated.response.text) }, usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -545,7 +575,7 @@ async function startServer() {
         JSON.stringify(clampFacts(body.facts), null, 2),
       ].join("\n");
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: prompt,
@@ -592,7 +622,7 @@ async function startServer() {
         },
         signal
       );
-      return { body: safeParseModelJson(response.text), usage: extractUsageSummary(response) };
+      return { body: safeParseModelJson(generated.response.text), usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 

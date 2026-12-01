@@ -54,6 +54,11 @@ export interface UsageDelta {
   totalTokenCount: number;
 }
 
+export interface ModelUsage {
+  promptTokens: number;
+  outputTokens: number;
+}
+
 export interface DailyLimits {
   requestsPerDay: number;
   tokensPerDay: number;
@@ -106,24 +111,33 @@ export class UsageLedger {
     });
   }
 
-  async record(uid: string, usage: UsageDelta, profile: { email?: string; displayName?: string }) {
+  async record(
+    uid: string,
+    usage: UsageDelta,
+    profile: { email?: string; displayName?: string },
+    model: string
+  ) {
     const prompt = Math.max(0, Math.floor(usage.promptTokenCount || 0));
     const output = Math.max(0, Math.floor(usage.candidatesTokenCount || 0));
     const total = Math.max(0, Math.floor(usage.totalTokenCount || prompt + output));
     if (total === 0) return;
 
-    const batch = this.db.batch();
-    batch.set(
-      this.dailyRef(uid),
+    const modelKey = model.replace(/^models\//, "").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
+    await this.dailyRef(uid).set(
       {
         promptTokens: FieldValue.increment(prompt),
         outputTokens: FieldValue.increment(output),
         totalTokens: FieldValue.increment(total),
+        modelUsage: {
+          [modelKey]: {
+            promptTokens: FieldValue.increment(prompt),
+            outputTokens: FieldValue.increment(output),
+          },
+        },
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
-    await batch.commit();
 
     const statsRef = this.db.collection("userStats").doc(uid);
     await this.db.runTransaction(async (tx) => {

@@ -14,6 +14,7 @@ The web app, API and Chrome extension ship from this repository. The extension i
 | OAuth consent screen | APIs & Services | Scopes: `drive.file`, `documents`, `spreadsheets`. `documents` and `spreadsheets` are *sensitive*, so they need Google verification (no CASA assessment, because `drive.readonly` was removed). |
 | OAuth web client | Credentials | Authorized JavaScript origins: the app origin. Authorized redirect URI: `https://<EXTENSION_ID>.chromiumapp.org/` (extension Drive access). |
 | Admin users | `bun run set-admin you@example.com` | Grants the `admin` custom claim. No admin email is hard-coded anywhere. |
+| AI cost report | `GEMINI_MODEL_RATES_JSON`, `USD_TO_KES_RATE`, `USD_TO_KES_RATE_AS_OF` | Admin Usage shows model-attributed token cost in USD/KSh and an editable subscription margin estimator. Update model prices and FX with their effective/as-of dates. |
 
 ## 2. Chrome Web Store
 
@@ -172,6 +173,7 @@ CI (`.github/workflows/ci.yml`) runs type checks, unit tests, the builds, and th
 - **Old unpacked extension (v2.x, Developer mode):** it can no longer pair; the `window.postMessage` bridge is gone from the web app. Ask users to remove it from `chrome://extensions` and install from the store. Its stored refresh token was exposed to web pages, so run a one-off script that calls `revokeRefreshTokens` for every user whose `users/{uid}.extensionConnectedAt` was set before this release.
 - **Saved Q&As:** new Q&As are stored in `users/{uid}/savedQAs`. Legacy `savedQAs` arrays on application documents remain readable and are shown alongside the new ones, but are no longer written.
 - **Token usage:** `userStats` token counters are now server-written. Historical client-written counts remain as they were.
+- **AI cost report:** cost attribution begins when model-level usage tracking is deployed. Earlier daily token totals remain visible as unpriced because the model cannot be reconstructed safely. Rates use the standard paid-tier token prices; the report excludes non-token charges and provider-specific discounts.
 - **Google Sheets:** the first push after upgrading adds a **CareerJogger ID** column (M) and matches existing rows by content, so no duplicates are created. Rows added by hand are never deleted.
 - **Drive:** files picked under the old `drive.readonly` scope must be picked again in the Picker before they can be re-imported.
 
@@ -181,3 +183,21 @@ CI (`.github/workflows/ci.yml`) runs type checks, unit tests, the builds, and th
 - After **Sign out everywhere**, Firestore still accepts already-issued ID tokens for up to one hour; the API rejects them immediately.
 - The extension supports Chrome, Edge and Brave (Chromium 116+). Firefox and Safari are not supported.
 - `signInWithPopup` with `authDomain` on `firebaseapp.com` can fail under third-party storage partitioning. Serve the auth helper from the app's own domain before relying on Safari.
+
+## 7. Setup status (project `gen-lang-client-0465446971`)
+
+| Item | Status |
+| --- | --- |
+| Chrome Web Store item `oejogcgaidbiedckjibhgoffbicogdja` (draft) | Created. Publisher verification submitted. |
+| APIs: Picker, Sheets, Docs, Drive, IAM Credentials, reCAPTCHA Enterprise, App Check | Enabled |
+| reCAPTCHA key `6LeMIjwuAAAAAEk1ejJ3Jx5ZwM2ahqQDdB49Axa7`, registered with App Check | Done. Allowed: `localhost`, `careerjogger.gitongacode.co.ke`. Not enforced. |
+| Token Creator role on `firebase-adminsdk-fbsvc` | Done |
+| Local admin key at `~/.config/careerjogger/sa.json` | Done (outside the repo) |
+| Firestore rules | Deployed 2026-12-02 |
+| OAuth scopes: `drive.file`, `documents`, `spreadsheets` (`drive.readonly` removed) | Done |
+| OAuth redirect URI for the extension | Done and checked |
+| Branding, Audience (Testing, test users added) | Done |
+| TTL on `usageDaily.expireAt` | **Blocked: billing account not active** |
+| Production domain | `careerjogger.gitongacode.co.ke` (DNS not working yet: Cloudflare refuses queries for the zone) |
+| Hosting | Cloud Run (`Dockerfile`), waiting on billing |
+| OAuth verification and store submission | Waiting on the production domain and privacy policy URL |
