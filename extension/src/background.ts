@@ -153,12 +153,15 @@ async function getIdToken(force = false): Promise<string> {
 
 async function authedFetch(url: string, init: RequestInit = {}, retried = false): Promise<Response> {
   const token = await getIdToken(retried);
+  // The version header is only for our own API: Google APIs (Firestore, Sheets)
+  // reject unknown headers in the CORS preflight, which surfaces as "Failed to fetch".
+  const ownApi = url.startsWith(CONFIG.apiBaseUrl);
   const res = await fetch(url, {
     ...init,
     headers: {
       ...(init.headers || {}),
       Authorization: `Bearer ${token}`,
-      "X-CJ-Extension-Version": CONFIG.version,
+      ...(ownApi ? { "X-CJ-Extension-Version": CONFIG.version } : {}),
     },
   });
   if (res.status === 401 && !retried) return authedFetch(url, init, true);
