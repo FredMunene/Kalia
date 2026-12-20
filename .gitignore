@@ -9,6 +9,7 @@ coverage/
 !.env.production
 dist-server/
 dist-extension/
+dist-extension-dev/
 careerjogger-extension-*.zip
 firestore-debug.log
 firebase-debug.log
