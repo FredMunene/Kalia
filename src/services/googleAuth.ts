@@ -250,3 +250,18 @@ export const logout = async () => {
   await auth.signOut();
   setAccessToken(null);
 };
+
+/** Plain-language message for Firebase sign-in errors shown on the page. */
+export function signInErrorMessage(err: unknown, fallback = "Google sign-in was cancelled or failed. Please try again."): string {
+  const code = (err as { code?: string } | null)?.code || "";
+  if (code === "auth/popup-blocked") {
+    return "Your browser blocked the Google sign-in window. Allow pop-ups for this site (icon at the right of the address bar), then click Sign in again.";
+  }
+  if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+    return "The Google sign-in window was closed before finishing. Click Sign in to try again.";
+  }
+  if (code === "auth/network-request-failed") {
+    return "Couldn't reach Google. Check your connection and try again.";
+  }
+  return err instanceof Error && !/^Firebase: Error \(auth\//.test(err.message) ? err.message : fallback;
+}

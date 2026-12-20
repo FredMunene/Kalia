@@ -21,6 +21,7 @@ import {
   logout,
   onAccessTokenChange,
   requestGoogleAccess,
+  signInErrorMessage,
 } from "./services/googleAuth";
 import {
   batchCreateFactDocs,
@@ -255,9 +256,7 @@ export default function App() {
         showToast("Connected to Google Drive, Docs & Sheets.");
       }
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : "Google Sign-In was cancelled or failed."
-      );
+      setAuthError(signInErrorMessage(err));
     } finally {
       setIsLoggingIn(false);
     }
@@ -270,7 +269,7 @@ export default function App() {
       setAccessToken(await requestGoogleAccess());
       showToast("Reconnected to Google Drive, Docs & Sheets.");
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Google access was not granted.");
+      setAuthError(signInErrorMessage(err, "Google access was not granted."));
     } finally {
       setIsLoggingIn(false);
     }
