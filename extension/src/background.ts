@@ -47,6 +47,19 @@ async function wipeSession() {
   await chrome.storage.session.clear();
 }
 
+/** Reads the user id (sub) from a Firebase ID token issued by Google; no signature check needed here. */
+function uidFromIdToken(idToken: string | undefined): string {
+  try {
+    const payload = idToken?.split(".")[1];
+    if (!payload) return "";
+    const json = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(payload.length / 4) * 4, "=")));
+    const sub = typeof json.sub === "string" ? json.sub : typeof json.user_id === "string" ? json.user_id : "";
+    return /^[A-Za-z0-9_-]{1,128}$/.test(sub) ? sub : "";
+  } catch {
+    return "";
+  }
+}
+
 async function signInWithCustomToken(customToken: string, email: string): Promise<StoredAuth> {
   const res = await fetch(
     `https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${encodeURIComponent(CONFIG.firebaseApiKey)}`,
@@ -63,12 +76,14 @@ async function signInWithCustomToken(customToken: string, email: string): Promis
     localId?: string;
     error?: { message?: string };
   };
-  if (!res.ok || !data.idToken || !data.refreshToken || !data.localId) {
+  // signInWithCustomToken does not return localId; the uid is the ID token's subject.
+  const uid = data.localId || uidFromIdToken(data.idToken);
+  if (!res.ok || !data.idToken || !data.refreshToken || !uid) {
     const reason = data.error?.message ? ` (${String(data.error.message).slice(0, 120)})` : ` (HTTP ${res.status})`;
     console.warn("[CareerJogger] signInWithCustomToken failed:", res.status, data.error);
     throw new Error(`Sign-in failed${reason}. Create a new connection code and try again.`);
   }
-  const auth: StoredAuth = { uid: data.localId, email, refreshToken: data.refreshToken };
+  const auth: StoredAuth = { uid, email, refreshToken: data.refreshToken };
   await chrome.storage.session.clear();
   await chrome.storage.local.set({ cj_auth: auth });
   await chrome.storage.session.set({
