@@ -145,16 +145,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidUserWorkspaceUpdate(data) {
-      return (!('uid' in data) || (isValidId(data.uid) && data.uid == request.auth.uid))
-        && (!('email' in data) || isStringMax(data.email, 320))
-        && (!('displayName' in data) || isStringMax(data.displayName, 200))
-        && (!('profile' in data) || isValidProfileMap(data.profile))
-        && (!('workspaceConfig' in data) || isValidWorkspaceConfigMap(data.workspaceConfig))
-        && (!('sheetConfig' in data) || isValidSheetConfigMap(data.sheetConfig))
-        && (!('masterCv' in data) || isValidMasterCvMap(data.masterCv))
-        && (!('extensionConnectedAt' in data) || isStringMax(data.extensionConnectedAt, 64))
-        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    function isValidUserWorkspaceChange(keys, data) {
+      return keys.hasOnly([
+          'displayName', 'email', 'profile', 'workspaceConfig',
+          'sheetConfig', 'masterCv', 'extensionConnectedAt', 'updatedAt'
+        ])
+        && (!('email' in keys) || isStringMax(data.email, 320))
+        && (!('displayName' in keys) || isStringMax(data.displayName, 200))
+        && (!('profile' in keys) || isValidProfileMap(data.profile))
+        && (!('workspaceConfig' in keys) || isValidWorkspaceConfigMap(data.workspaceConfig))
+        && (!('sheetConfig' in keys) || isValidSheetConfigMap(data.sheetConfig))
+        && (!('masterCv' in keys) || isValidMasterCvMap(data.masterCv))
+        && (!('extensionConnectedAt' in keys) || isStringMax(data.extensionConnectedAt, 64))
+        && data.updatedAt is timestamp;
     }
 
     function isValidCareerFact(data, factId) {
@@ -363,15 +366,14 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
+      // Only the fields being changed are validated: re-validating every map
+      // on a full document exceeded the rules evaluation limit and denied
+      // legitimate saves. Unchanged fields were validated when written.
       allow update: if isVerifiedEmail()
         && isValidId(userId)
-        && isValidUserWorkspaceUpdate(incoming())
-          && stampsUpdatedAt()
         && isOwner(userId)
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'email', 'profile', 'workspaceConfig',
-          'sheetConfig', 'masterCv', 'extensionConnectedAt', 'updatedAt'
-        ]);
+        && stampsUpdatedAt()
+        && isValidUserWorkspaceChange(incoming().diff(existing()).affectedKeys(), incoming());
 
       allow delete: if false;
 

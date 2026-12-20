@@ -143,6 +143,38 @@ describe("user workspace", () => {
     await assertSucceeds(updateDoc(doc(db, "users/alice"), { displayName: "A", updatedAt: serverTimestamp() }));
   });
 
+  it("saves the master CV on a fully populated workspace (rules evaluation limit regression)", async () => {
+    const s = (n: number) => "x".repeat(n);
+    const full = {
+      ...userDoc("alice"),
+      profile: {
+        fullName: s(30), email: "alice@example.com", phone: s(12), location: s(20), headline: s(80),
+        linkedinUrl: s(40), githubUrl: s(40), portfolioUrl: s(40), xUrl: s(40), workAuth: s(20), yearsExperience: "4+",
+      },
+      workspaceConfig: {
+        rootFolderId: s(33), rootFolderName: s(22), rootFolderUrl: s(72), trackersFolderId: s(33),
+        cvsFolderId: s(33), coverLettersFolderId: s(33), sourcesFolderId: s(33), createdAt: s(24),
+      },
+      sheetConfig: {
+        spreadsheetId: s(44), spreadsheetTitle: s(24), spreadsheetUrl: s(88),
+        pipelineTab: s(15), logTab: s(16), lastSyncedAt: s(24),
+      },
+    };
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), "users/alice"), { ...full, createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
+    });
+    const masterCv = {
+      fileName: "master.md", mimeType: "text/plain", googleDocId: s(44), googleDocUrl: s(90), driveFileId: s(33),
+      driveFileUrl: s(80), factsFileId: s(33), rawTextPreview: s(12000), updatedAt: new Date().toISOString(),
+    };
+    const db = verified("alice");
+    await assertSucceeds(updateDoc(doc(db, "users/alice"), { masterCv, updatedAt: serverTimestamp() }));
+    // Changed fields are still validated.
+    await assertFails(updateDoc(doc(db, "users/alice"), { masterCv: { ...masterCv, evil: true }, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(db, "users/alice"), { profile: { fullName: 5 }, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(db, "users/alice"), { uid: "mallory", updatedAt: serverTimestamp() }));
+  });
+
   it("does not let clients delete the workspace (server handles account deletion)", async () => {
     await assertFails(deleteDoc(doc(verified("alice"), "users/alice")));
   });
