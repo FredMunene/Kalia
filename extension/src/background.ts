@@ -61,9 +61,12 @@ async function signInWithCustomToken(customToken: string, email: string): Promis
     refreshToken?: string;
     expiresIn?: string;
     localId?: string;
+    error?: { message?: string };
   };
   if (!res.ok || !data.idToken || !data.refreshToken || !data.localId) {
-    throw new Error("Sign-in failed. Create a new connection code and try again.");
+    const reason = data.error?.message ? ` (${String(data.error.message).slice(0, 120)})` : ` (HTTP ${res.status})`;
+    console.warn("[CareerJogger] signInWithCustomToken failed:", res.status, data.error);
+    throw new Error(`Sign-in failed${reason}. Create a new connection code and try again.`);
   }
   const auth: StoredAuth = { uid: data.localId, email, refreshToken: data.refreshToken };
   await chrome.storage.session.clear();
