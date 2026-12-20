@@ -8,10 +8,11 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { initializeApp, getApps, getApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getAppCheck } from "firebase-admin/app-check";
-import { getFirestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { allowedCorsOrigins, readFirebaseConfig, serverConfig } from "./server/config";
 import { HttpError, verifyCaller, versionAtLeast, type CallerIdentity } from "./server/auth";
-import { MinuteRateLimiter, QuotaExceededError, UsageLedger } from "./server/quota";
+import { isAiPausedUpstream } from "./server/upstream";
+import { effectiveLimits, MinuteRateLimiter, parseLimitOverride, QuotaExceededError, UsageLedger, utcDayKey, type UserLimitOverride } from "./server/quota";
 import { AccountService } from "./server/account";
 import { buildCostReport, parseModelRates, type DailyUsageDocument } from "./server/costs";
 import { BlockedUrlError, fetchPublicPage } from "./server/ssrf";
@@ -151,6 +152,9 @@ function safeParseModelJson<T = Record<string, unknown>>(rawText: string | undef
   }
 }
 
+const AI_PAUSED_MESSAGE =
+  "AI features are paused for the rest of this month because the usage budget was reached. Your data is safe and everything else keeps working.";
+
 // ---------------------------------------------------------------------------
 // Error mapping (never leak raw upstream errors to clients)
 // ---------------------------------------------------------------------------
@@ -166,6 +170,12 @@ function sendError(res: express.Response, err: unknown) {
     return res.status(400).json({ error: err.message, code: "URL_BLOCKED" });
   }
   const raw = err instanceof Error ? err.message : String(err);
+  // Gemini stopped by the monthly spend cap, billing, or a suspended key.
+  if (isAiPausedUpstream(raw)) {
+    const errorId = crypto.randomUUID();
+    console.error(`[api] AI paused upstream ${errorId}:`, raw.slice(0, 500));
+    return res.status(503).json({ error: AI_PAUSED_MESSAGE, code: "AI_PAUSED" });
+  }
   if (/AbortError|aborted/i.test(raw)) {
     return res.status(504).json({ error: "The AI request timed out. Please retry.", code: "AI_TIMEOUT" });
   }
@@ -212,6 +222,7 @@ function aiRoute(handler: AiHandler): express.RequestHandler {
     try {
       const caller = await verifyCaller(req, authDeps);
       checkExtensionVersion(req, caller);
+      if (serverConfig.aiPaused) throw new HttpError(503, AI_PAUSED_MESSAGE, "AI_PAUSED");
       aiLimiter.take(caller.uid);
       const ai = getGeminiClient();
       const usageDay = await ledger.reserve(caller.uid);
@@ -293,6 +304,61 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, minExtensionVersion: serverConfig.minExtensionVersion });
   });
+
+  async function requireAdmin(req: express.Request) {
+    const caller = await verifyCaller(req, authDeps);
+    if (caller.token.admin !== true) throw new HttpError(403, "Admin access required.", "ADMIN_REQUIRED");
+    return caller;
+  }
+
+  // Today's usage and the effective limit for every user who has used AI today
+  // or has an override. Reads one day of buckets plus the (small) overrides list.
+  app.get("/api/admin/usage-today", asyncRoute(async (req, res) => {
+    await requireAdmin(req);
+    const day = utcDayKey();
+    const defaults = { requestsPerDay: serverConfig.aiRequestsPerDay, tokensPerDay: serverConfig.aiTokensPerDay };
+    const [usage, overrides] = await Promise.all([
+      adminDb.collection("usageDaily").where("day", "==", day).get(),
+      adminDb.collection("userLimits").get(),
+    ]);
+    const users: Record<string, {
+      requests: number; totalTokens: number;
+      limits: ReturnType<typeof effectiveLimits>;
+      override: UserLimitOverride | null;
+    }> = {};
+    const overrideById = new Map(overrides.docs.map((d) => [d.id, d.data() as UserLimitOverride]));
+    for (const d of usage.docs) {
+      const data = d.data();
+      const uid = String(data.uid || "");
+      if (!uid) continue;
+      users[uid] = {
+        requests: Number(data.requests || 0),
+        totalTokens: Number(data.totalTokens || 0),
+        limits: effectiveLimits(defaults, overrideById.get(uid)),
+        override: overrideById.get(uid) || null,
+      };
+    }
+    for (const [uid, override] of overrideById) {
+      users[uid] ??= { requests: 0, totalTokens: 0, limits: effectiveLimits(defaults, override), override };
+    }
+    res.json({ day, defaults, paused: serverConfig.aiPaused, users });
+  }));
+
+  app.put("/api/admin/users/:uid/limits", asyncRoute(async (req, res) => {
+    const caller = await requireAdmin(req);
+    const uid = String(req.params.uid || "");
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) throw new HttpError(400, "Invalid user id.", "BAD_REQUEST");
+    const override = parseLimitOverride(req.body);
+    const ref = adminDb.collection("userLimits").doc(uid);
+    const isDefault = override.requestsPerDay === null && override.tokensPerDay === null && !override.blocked && !override.note;
+    if (isDefault) {
+      await ref.delete();
+    } else {
+      await ref.set({ ...override, updatedAt: FieldValue.serverTimestamp(), updatedBy: caller.uid });
+    }
+    console.log(`[admin] ${caller.uid} set limits for ${uid}:`, JSON.stringify(override));
+    res.json({ ok: true, override: isDefault ? null : override });
+  }));
 
   // Building the report reads every usage bucket in the window; cache briefly.
   const costReportCache = new Map<number, { at: number; body: unknown }>();
@@ -745,7 +811,20 @@ async function startServer() {
     viteReady = true;
   } else {
     const distDir = path.resolve(ROOT_DIR, "dist");
-    spaRouter.use(express.static(distDir, { index: false, maxAge: "1h" }));
+    spaRouter.use(express.static(distDir, {
+      index: false,
+      maxAge: "1h",
+      setHeaders(res, filePath) {
+        const name = path.basename(filePath);
+        if (name === "sw.js" || name === "manifest.webmanifest") {
+          // Always revalidate so a new release is picked up immediately.
+          res.setHeader("Cache-Control", "no-cache");
+        } else if (/-[A-Za-z0-9_-]{8}\.(?:js|mjs|css)$/.test(name)) {
+          // Vite's content-hashed build output never changes.
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        }
+      },
+    }));
     spaRouter.get("*", (_req, res) => {
       res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distDir, "index.html"));

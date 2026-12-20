@@ -243,5 +243,7 @@ describe("server-only collections", () => {
     await assertFails(setDoc(doc(db, "usageDaily/alice_20260101"), { requests: 0 }));
     await assertFails(getDoc(doc(db, "extensionPairings/abc")));
     await assertFails(setDoc(doc(db, "extensionPairings/abc"), { uid: "alice" }));
+    await assertFails(getDoc(doc(db, "userLimits/alice")));
+    await assertFails(setDoc(doc(db, "userLimits/alice"), { blocked: false, tokensPerDay: 0 }));
   });
 });

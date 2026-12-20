@@ -1,5 +1,6 @@
 import type { Firestore } from "firebase-admin/firestore";
 import { FieldValue } from "firebase-admin/firestore";
+import { HttpError } from "./auth";
 
 export class QuotaExceededError extends Error {
   constructor(message: string, readonly retryAfterSeconds: number) {
@@ -65,6 +66,47 @@ export interface DailyLimits {
 }
 
 /**
+ * Per-user override stored by admins in the server-only `userLimits/{uid}`.
+ * A null or missing limit means "use the default"; 0 means unlimited.
+ */
+export interface UserLimitOverride {
+  requestsPerDay?: number | null;
+  tokensPerDay?: number | null;
+  blocked?: boolean;
+  note?: string;
+}
+
+export function effectiveLimits(defaults: DailyLimits, override?: UserLimitOverride | null): DailyLimits & { blocked: boolean } {
+  const pick = (value: number | null | undefined, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+  return {
+    requestsPerDay: pick(override?.requestsPerDay, defaults.requestsPerDay),
+    tokensPerDay: pick(override?.tokensPerDay, defaults.tokensPerDay),
+    blocked: override?.blocked === true,
+  };
+}
+
+/** Validates an admin's limit update; throws HttpError(400) on bad input. */
+export function parseLimitOverride(body: unknown): Required<UserLimitOverride> {
+  const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const limit = (key: string) => {
+    const value = input[key];
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 0 || n > 1_000_000_000) {
+      throw new HttpError(400, `${key} must be a whole number from 0 to 1,000,000,000, or empty for the default.`, "BAD_REQUEST");
+    }
+    return n;
+  };
+  return {
+    requestsPerDay: limit("requestsPerDay"),
+    tokensPerDay: limit("tokensPerDay"),
+    blocked: input.blocked === true,
+    note: typeof input.note === "string" ? input.note.slice(0, 500) : "",
+  };
+}
+
+/**
  * Daily per-user quota stored in Firestore (server-only collection `usageDaily`).
  * `reserve` counts the request before the model is called so concurrent
  * requests cannot all slip under the limit; `record` adds actual token usage
@@ -81,18 +123,23 @@ export class UsageLedger {
   async reserve(uid: string): Promise<string> {
     const day = utcDayKey();
     const ref = this.dailyRef(uid, day);
+    const limitsRef = this.db.collection("userLimits").doc(uid);
     await this.db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
+      const [snap, limitSnap] = await Promise.all([tx.get(ref), tx.get(limitsRef)]);
+      const limits = effectiveLimits(this.limits, limitSnap.exists ? (limitSnap.data() as UserLimitOverride) : null);
+      if (limits.blocked) {
+        throw new HttpError(403, "AI features are turned off for your account. Contact support if you think this is a mistake.", "AI_DISABLED_FOR_USER");
+      }
       const data = snap.exists ? snap.data() || {} : {};
       const requests = Number(data.requests || 0);
       const tokens = Number(data.totalTokens || 0);
-      if (this.limits.requestsPerDay > 0 && requests >= this.limits.requestsPerDay) {
+      if (limits.requestsPerDay > 0 && requests >= limits.requestsPerDay) {
         throw new QuotaExceededError(
           "Daily AI request limit reached. It resets at midnight UTC.",
           secondsUntilUtcMidnight()
         );
       }
-      if (this.limits.tokensPerDay > 0 && tokens >= this.limits.tokensPerDay) {
+      if (limits.tokensPerDay > 0 && tokens >= limits.tokensPerDay) {
         throw new QuotaExceededError(
           "Daily AI usage budget reached. It resets at midnight UTC.",
           secondsUntilUtcMidnight()

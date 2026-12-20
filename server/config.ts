@@ -49,10 +49,10 @@ export const serverConfig = {
   aiRequestsPerMinute: intEnv("AI_REQUESTS_PER_MINUTE", 10),
 
   /** Per-user AI requests per UTC day (global, stored in Firestore). */
-  aiRequestsPerDay: intEnv("AI_REQUESTS_PER_DAY", 150),
+  aiRequestsPerDay: intEnv("AI_REQUESTS_PER_DAY", 50),
 
   /** Per-user Gemini tokens per UTC day (global, stored in Firestore). */
-  aiTokensPerDay: intEnv("AI_TOKENS_PER_DAY", 1_500_000),
+  aiTokensPerDay: intEnv("AI_TOKENS_PER_DAY", 200_000),
 
   /** Max JSON body size for AI endpoints. */
   maxBodyBytes: intEnv("MAX_BODY_BYTES", 8 * 1024 * 1024),
@@ -62,6 +62,8 @@ export const serverConfig = {
 
   /** When "true", requests without a valid Firebase App Check token are rejected. */
   enforceAppCheck: process.env.APP_CHECK_ENFORCE === "true",
+  /** Manual kill switch: every AI route answers "paused" without calling Gemini. */
+  aiPaused: process.env.AI_PAUSED === "true",
 
   /** Extension pairing code lifetime. */
   pairingTtlMs: intEnv("PAIRING_TTL_SECONDS", 300) * 1000,

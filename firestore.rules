@@ -518,6 +518,7 @@ service cloud.firestore {
     // Server-only collections (Admin SDK bypasses rules):
     //   /usageDaily/{uid_day}        per-user daily AI quota buckets
     //   /extensionPairings/{hash}    single-use extension pairing codes
+    //   /userLimits/{uid}            admin-set per-user AI limits / block
     // They fall through to the default deny above.
   }
 }
