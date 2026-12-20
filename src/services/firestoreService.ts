@@ -140,7 +140,20 @@ export interface UserWorkspaceDocData {
   extensionConnectedAt?: string;
 }
 
-export async function ensureUserWorkspaceDoc(user: User): Promise<void> {
+// First sign-in can trigger this from two places at once (sign-in handler and
+// auth-state listener). Both would see "no doc" and the second create is then
+// rejected by the rules as an update, so share one in-flight call per user.
+const ensuringUserDocs = new Map<string, Promise<void>>();
+
+export function ensureUserWorkspaceDoc(user: User): Promise<void> {
+  const pending = ensuringUserDocs.get(user.uid);
+  if (pending) return pending;
+  const run = ensureUserWorkspaceDocOnce(user).finally(() => ensuringUserDocs.delete(user.uid));
+  ensuringUserDocs.set(user.uid, run);
+  return run;
+}
+
+async function ensureUserWorkspaceDocOnce(user: User): Promise<void> {
   const userPath = `users/${user.uid}`;
   const statsPath = `userStats/${user.uid}`;
 
