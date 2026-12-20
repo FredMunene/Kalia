@@ -43,6 +43,13 @@ async function fetchGoogleJson<T>(url: string, accessToken: string, init?: Reque
       clearAccessToken();
       throw new Error("Google access expired. Click Reconnect Google and try again.");
     }
+    // drive.file only grants files CareerJogger created or the user chose in
+    // the Picker; anything else comes back 403/404 from Sheets and Docs.
+    if ((res.status === 403 || res.status === 404) && /(sheets|docs)\.googleapis\.com/.test(url)) {
+      throw new Error(
+        "CareerJogger can't open that Google file. Choose it again with \"Choose Sheet from Drive\", or create a new tracker."
+      );
+    }
     const apiErr = (parsed as { error?: { message?: string } } | null)?.error?.message;
     throw new Error(apiErr || `Google API error (${res.status})`);
   }

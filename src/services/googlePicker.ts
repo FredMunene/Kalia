@@ -56,7 +56,10 @@ const SUPPORTED_MIME_TYPES = [
   "image/webp",
 ].join(",");
 
-export async function pickDriveFiles(accessToken: string, opts: { multiselect?: boolean } = {}): Promise<DriveFileEntry[]> {
+export async function pickDriveFiles(
+  accessToken: string,
+  opts: { multiselect?: boolean; mimeTypes?: string; title?: string } = {}
+): Promise<DriveFileEntry[]> {
   await loadPicker();
   const g = (window as any).google;
   const developerKey = (import.meta.env.VITE_GOOGLE_PICKER_API_KEY as string | undefined) || firebaseConfig.apiKey;
@@ -66,14 +69,14 @@ export async function pickDriveFiles(accessToken: string, opts: { multiselect?: 
     const view = new g.picker.DocsView(g.picker.ViewId.DOCS)
       .setIncludeFolders(true)
       .setSelectFolderEnabled(false)
-      .setMimeTypes(SUPPORTED_MIME_TYPES);
+      .setMimeTypes(opts.mimeTypes || SUPPORTED_MIME_TYPES);
     let builder = new g.picker.PickerBuilder()
       .addView(view)
       .setOAuthToken(accessToken)
       .setDeveloperKey(developerKey)
       .setAppId(appId)
       .setOrigin(window.location.origin)
-      .setTitle("Choose your CV and career documents")
+      .setTitle(opts.title || "Choose your CV and career documents")
       .setCallback((data: any) => {
         const action = data[g.picker.Response.ACTION];
         if (action === g.picker.Action.PICKED) {
@@ -93,4 +96,13 @@ export async function pickDriveFiles(accessToken: string, opts: { multiselect?: 
     if (opts.multiselect) builder = builder.enableFeature(g.picker.Feature.MULTISELECT_ENABLED);
     builder.build().setVisible(true);
   });
+}
+
+/** Let the user choose one existing Google Sheet, which grants drive.file access to it. */
+export async function pickSpreadsheet(accessToken: string): Promise<DriveFileEntry | null> {
+  const [file] = await pickDriveFiles(accessToken, {
+    mimeTypes: "application/vnd.google-apps.spreadsheet",
+    title: "Choose your job tracker sheet",
+  });
+  return file || null;
 }

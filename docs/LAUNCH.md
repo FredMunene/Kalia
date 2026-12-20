@@ -11,7 +11,7 @@ The web app, API and Chrome extension ship from this repository. The extension i
 | Firestore TTL policy on `usageDaily.expireAt` | Firestore → TTL | Deletes daily quota buckets after 35 days. |
 | Firebase App Check with reCAPTCHA Enterprise | App Check | Set `VITE_RECAPTCHA_SITE_KEY`. Turn on `APP_CHECK_ENFORCE=true` once monitoring shows valid tokens. |
 | Google Picker API enabled | APIs & Services | The browser key must allow the Picker API from the app origin. |
-| OAuth consent screen | APIs & Services | Scopes: `drive.file`, `documents`, `spreadsheets`. `documents` and `spreadsheets` are *sensitive*, so they need Google verification (no CASA assessment, because `drive.readonly` was removed). |
+| OAuth consent screen | APIs & Services | Scope: `drive.file` only. It is non-sensitive and also covers the Docs and Sheets APIs for files the app created or the user picked, so no sensitive-scope verification is needed. Existing sheets are linked through the Google Picker. |
 | OAuth web client | Credentials | Authorized JavaScript origins: the app origin. Authorized redirect URI: `https://<EXTENSION_ID>.chromiumapp.org/` (extension Drive access). |
 | Admin users | `bun run set-admin you@example.com` | Grants the `admin` custom claim. No admin email is hard-coded anywhere. |
 | AI cost report | `GEMINI_MODEL_RATES_JSON`, `USD_TO_KES_RATE`, `USD_TO_KES_RATE_AS_OF` | Admin Usage shows model-attributed token cost in USD/KSh and an editable subscription margin estimator. Update model prices and FX with their effective/as-of dates. |
@@ -194,7 +194,7 @@ CI (`.github/workflows/ci.yml`) runs type checks, unit tests, the builds, and th
 | Token Creator role on `firebase-adminsdk-fbsvc` | Done |
 | Local admin key at `~/.config/careerjogger/sa.json` | Done (outside the repo) |
 | Firestore rules | Deployed 2026-12-02 |
-| OAuth scopes: `drive.file`, `documents`, `spreadsheets` (`drive.readonly` removed) | Done |
+| OAuth scope: `drive.file` only (`drive.readonly`, `documents`, `spreadsheets` removed) | Done |
 | OAuth redirect URI for the extension | Done and checked |
 | Branding, Audience (Testing, test users added) | Done |
 | TTL on `usageDaily.expireAt` | **Blocked: billing account not active** |

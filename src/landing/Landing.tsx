@@ -212,6 +212,7 @@ export const Landing: React.FC<LandingProps> = (props) => {
         <div className="cj-foot">
           <span>{content.close.footer.maker}</span>
           <a href="/privacy.html">{content.close.footer.privacy}</a>
+          <a href="/terms.html">{content.close.footer.terms}</a>
           <a href={`mailto:${content.close.footer.contact}`}>{content.close.footer.contact}</a>
         </div>
       </footer>

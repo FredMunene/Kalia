@@ -74,6 +74,7 @@ export const content = {
     footer: {
       maker: "Made by Fretammy Technologies, Kenya",
       privacy: "Privacy policy",
+      terms: "Terms",
       contact: "fred@nallalabs.xyz",
     },
   },
