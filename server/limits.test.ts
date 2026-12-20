@@ -36,6 +36,11 @@ describe("isAiPausedUpstream", () => {
     expect(isAiPausedUpstream("403 PERMISSION_DENIED: BILLING_DISABLED for project")).toBe(true);
     expect(isAiPausedUpstream("Service paused by spend cap enforcement")).toBe(true);
     expect(isAiPausedUpstream("CONSUMER_SUSPENDED")).toBe(true);
+    expect(
+      isAiPausedUpstream(
+        '{"error":{"code":402,"message":"Your prepayment credits are depleted. Please go to AI Studio","status":"RESOURCE_EXHAUSTED"}}'
+      )
+    ).toBe(true);
   });
   it("does not misread ordinary model errors", () => {
     expect(isAiPausedUpstream("Invalid thinking budget: must be between 0 and 24576")).toBe(false);

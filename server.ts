@@ -84,6 +84,8 @@ function extractUsageSummary(response: {
 
 function isTransientError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err);
+  // Billing stops also say RESOURCE_EXHAUSTED; retrying them only wastes time.
+  if (isAiPausedUpstream(raw)) return false;
   return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT/.test(raw);
 }
 
