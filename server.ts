@@ -8,11 +8,13 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { initializeApp, getApps, getApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { getAppCheck } from "firebase-admin/app-check";
-import { getFirestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { allowedCorsOrigins, readFirebaseConfig, serverConfig } from "./server/config";
 import { HttpError, verifyCaller, versionAtLeast, type CallerIdentity } from "./server/auth";
-import { MinuteRateLimiter, QuotaExceededError, UsageLedger } from "./server/quota";
+import { isAiPausedUpstream } from "./server/upstream";
+import { effectiveLimits, MinuteRateLimiter, parseLimitOverride, QuotaExceededError, UsageLedger, utcDayKey, type UserLimitOverride } from "./server/quota";
 import { AccountService } from "./server/account";
+import { buildCostReport, parseModelRates, type DailyUsageDocument } from "./server/costs";
 import { BlockedUrlError, fetchPublicPage } from "./server/ssrf";
 import {
   clampFacts,
@@ -63,16 +65,27 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 function extractUsageSummary(response: {
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    toolUsePromptTokenCount?: number;
+    totalTokenCount?: number;
+  };
 }) {
-  const promptTokenCount = Number(response.usageMetadata?.promptTokenCount || 0);
-  const candidatesTokenCount = Number(response.usageMetadata?.candidatesTokenCount || 0);
-  const totalTokenCount = Number(response.usageMetadata?.totalTokenCount || promptTokenCount + candidatesTokenCount);
+  const meta = response.usageMetadata || {};
+  // Thinking tokens are billed at the output rate and tool-use prompt tokens at
+  // the input rate, but neither is included in prompt/candidates counts.
+  const promptTokenCount = Number(meta.promptTokenCount || 0) + Number(meta.toolUsePromptTokenCount || 0);
+  const candidatesTokenCount = Number(meta.candidatesTokenCount || 0) + Number(meta.thoughtsTokenCount || 0);
+  const totalTokenCount = Math.max(Number(meta.totalTokenCount || 0), promptTokenCount + candidatesTokenCount);
   return { promptTokenCount, candidatesTokenCount, totalTokenCount };
 }
 
 function isTransientError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err);
+  // Billing stops also say RESOURCE_EXHAUSTED; retrying them only wastes time.
+  if (isAiPausedUpstream(raw)) return false;
   return /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT/.test(raw);
 }
 
@@ -89,15 +102,19 @@ async function generateWithResilience(
   params: { contents: GenerateParams["contents"]; config: NonNullable<GenerateParams["config"]> },
   signal: AbortSignal
 ) {
+  const run = async (model: string) => ({
+    response: await ai.models.generateContent({
+      model,
+      contents: params.contents,
+      config: { ...params.config, abortSignal: signal },
+    }),
+    model,
+  });
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (signal.aborted) break;
     try {
-      return await ai.models.generateContent({
-        model: PRIMARY_MODEL,
-        contents: params.contents,
-        config: { ...params.config, abortSignal: signal },
-      });
+      return await run(PRIMARY_MODEL);
     } catch (err) {
       lastError = err;
       console.warn(`[Gemini] ${PRIMARY_MODEL} attempt ${attempt + 1} failed:`, err instanceof Error ? err.message : err);
@@ -107,11 +124,14 @@ async function generateWithResilience(
   }
   if (!signal.aborted && isTransientError(lastError)) {
     const { thinkingConfig: _drop, ...fallbackConfig } = params.config;
-    return await ai.models.generateContent({
+    return {
+      response: await ai.models.generateContent({
+        model: FALLBACK_MODEL,
+        contents: params.contents,
+        config: { ...fallbackConfig, abortSignal: signal },
+      }),
       model: FALLBACK_MODEL,
-      contents: params.contents,
-      config: { ...fallbackConfig, abortSignal: signal },
-    });
+    };
   }
   throw lastError ?? new HttpError(504, "The AI request timed out. Please retry.", "AI_TIMEOUT");
 }
@@ -134,6 +154,9 @@ function safeParseModelJson<T = Record<string, unknown>>(rawText: string | undef
   }
 }
 
+const AI_PAUSED_MESSAGE =
+  "AI features are paused for the rest of this month because the usage budget was reached. Your data is safe and everything else keeps working.";
+
 // ---------------------------------------------------------------------------
 // Error mapping (never leak raw upstream errors to clients)
 // ---------------------------------------------------------------------------
@@ -149,6 +172,12 @@ function sendError(res: express.Response, err: unknown) {
     return res.status(400).json({ error: err.message, code: "URL_BLOCKED" });
   }
   const raw = err instanceof Error ? err.message : String(err);
+  // Gemini stopped by the monthly spend cap, billing, or a suspended key.
+  if (isAiPausedUpstream(raw)) {
+    const errorId = crypto.randomUUID();
+    console.error(`[api] AI paused upstream ${errorId}:`, raw.slice(0, 500));
+    return res.status(503).json({ error: AI_PAUSED_MESSAGE, code: "AI_PAUSED" });
+  }
   if (/AbortError|aborted/i.test(raw)) {
     return res.status(504).json({ error: "The AI request timed out. Please retry.", code: "AI_TIMEOUT" });
   }
@@ -182,7 +211,7 @@ type AiHandler = (ctx: {
   caller: CallerIdentity;
   ai: GoogleGenAI;
   signal: AbortSignal;
-}) => Promise<{ body: Record<string, unknown>; usage?: ReturnType<typeof extractUsageSummary> } | { early: Record<string, unknown> }>;
+}) => Promise<{ body: Record<string, unknown>; usage?: ReturnType<typeof extractUsageSummary>; model?: string } | { early: Record<string, unknown> }>;
 
 function aiRoute(handler: AiHandler): express.RequestHandler {
   return async (req, res) => {
@@ -195,16 +224,17 @@ function aiRoute(handler: AiHandler): express.RequestHandler {
     try {
       const caller = await verifyCaller(req, authDeps);
       checkExtensionVersion(req, caller);
+      if (serverConfig.aiPaused) throw new HttpError(503, AI_PAUSED_MESSAGE, "AI_PAUSED");
       aiLimiter.take(caller.uid);
       const ai = getGeminiClient();
-      await ledger.reserve(caller.uid);
+      const usageDay = await ledger.reserve(caller.uid);
       const result = await handler({ req, caller, ai, signal: controller.signal });
       if ("early" in result) {
         return res.json(result.early);
       }
       if (result.usage) {
         await ledger
-          .record(caller.uid, result.usage, { email: caller.email, displayName: caller.displayName })
+          .record(caller.uid, result.usage, { email: caller.email, displayName: caller.displayName }, result.model || PRIMARY_MODEL, usageDay)
           .catch((e) => console.error("[usage] failed to record usage:", e));
       }
       return res.json({ ...result.body, usage: result.usage });
@@ -277,6 +307,89 @@ async function startServer() {
     res.json({ ok: true, minExtensionVersion: serverConfig.minExtensionVersion });
   });
 
+  async function requireAdmin(req: express.Request) {
+    const caller = await verifyCaller(req, authDeps);
+    if (caller.token.admin !== true) throw new HttpError(403, "Admin access required.", "ADMIN_REQUIRED");
+    return caller;
+  }
+
+  // Today's usage and the effective limit for every user who has used AI today
+  // or has an override. Reads one day of buckets plus the (small) overrides list.
+  app.get("/api/admin/usage-today", asyncRoute(async (req, res) => {
+    await requireAdmin(req);
+    const day = utcDayKey();
+    const defaults = { requestsPerDay: serverConfig.aiRequestsPerDay, tokensPerDay: serverConfig.aiTokensPerDay };
+    const [usage, overrides] = await Promise.all([
+      adminDb.collection("usageDaily").where("day", "==", day).get(),
+      adminDb.collection("userLimits").get(),
+    ]);
+    const users: Record<string, {
+      requests: number; totalTokens: number;
+      limits: ReturnType<typeof effectiveLimits>;
+      override: UserLimitOverride | null;
+    }> = {};
+    const overrideById = new Map(overrides.docs.map((d) => [d.id, d.data() as UserLimitOverride]));
+    for (const d of usage.docs) {
+      const data = d.data();
+      const uid = String(data.uid || "");
+      if (!uid) continue;
+      users[uid] = {
+        requests: Number(data.requests || 0),
+        totalTokens: Number(data.totalTokens || 0),
+        limits: effectiveLimits(defaults, overrideById.get(uid)),
+        override: overrideById.get(uid) || null,
+      };
+    }
+    for (const [uid, override] of overrideById) {
+      users[uid] ??= { requests: 0, totalTokens: 0, limits: effectiveLimits(defaults, override), override };
+    }
+    res.json({ day, defaults, paused: serverConfig.aiPaused, users });
+  }));
+
+  app.put("/api/admin/users/:uid/limits", asyncRoute(async (req, res) => {
+    const caller = await requireAdmin(req);
+    const uid = String(req.params.uid || "");
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) throw new HttpError(400, "Invalid user id.", "BAD_REQUEST");
+    const override = parseLimitOverride(req.body);
+    const ref = adminDb.collection("userLimits").doc(uid);
+    const isDefault = override.requestsPerDay === null && override.tokensPerDay === null && !override.blocked && !override.note;
+    if (isDefault) {
+      await ref.delete();
+    } else {
+      await ref.set({ ...override, updatedAt: FieldValue.serverTimestamp(), updatedBy: caller.uid });
+    }
+    console.log(`[admin] ${caller.uid} set limits for ${uid}:`, JSON.stringify(override));
+    res.json({ ok: true, override: isDefault ? null : override });
+  }));
+
+  // Building the report reads every usage bucket in the window; cache briefly.
+  const costReportCache = new Map<number, { at: number; body: unknown }>();
+  app.get("/api/admin/cost-report", asyncRoute(async (req, res) => {
+    const caller = await verifyCaller(req, authDeps);
+    if (caller.token.admin !== true) throw new HttpError(403, "Admin access required.", "ADMIN_REQUIRED");
+    const requestedDays = Number.parseInt(String(req.query.days || "30"), 10);
+    const days = Number.isFinite(requestedDays) ? Math.max(1, Math.min(90, requestedDays)) : 30;
+    const cached = costReportCache.get(days);
+    if (cached && Date.now() - cached.at < 5 * 60 * 1000) return res.json(cached.body);
+    const end = new Date();
+    const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate() - (days - 1)));
+    const toDay = end.toISOString().slice(0, 10).replace(/-/g, "");
+    const fromDay = start.toISOString().slice(0, 10).replace(/-/g, "");
+    const snapshot = await adminDb.collection("usageDaily")
+      .where("day", ">=", fromDay)
+      .where("day", "<=", toDay)
+      .get();
+    const fx = Number(process.env.USD_TO_KES_RATE || "130.14");
+    const fxUsdToKes = Number.isFinite(fx) && fx > 0 ? fx : 130.14;
+    const fxAsOf = process.env.USD_TO_KES_RATE_AS_OF || "2026-11-26";
+    const report = buildCostReport(
+      snapshot.docs.map((doc) => doc.data() as DailyUsageDocument),
+      { fromDay, toDay, days, fxUsdToKes, fxAsOf, rates: parseModelRates(process.env.GEMINI_MODEL_RATES_JSON) }
+    );
+    costReportCache.set(days, { at: Date.now(), body: report });
+    return res.json(report);
+  }));
+
   // ---------------------------------------------------------------- AI routes
   app.post(
     "/api/ai/extract-facts",
@@ -317,7 +430,7 @@ async function startServer() {
         }
       }
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: { parts },
@@ -355,15 +468,18 @@ async function startServer() {
                       sourceFileId: { type: Type.STRING },
                       sourceFileName: { type: Type.STRING },
                     },
+                    required: ["category", "title", "detail"],
                   },
                 },
               },
+              // Without "required" the model may return only the profile.
+              required: ["profile", "facts"],
             },
           },
         },
         signal
       );
-      return { body: safeParseModelJson(response.text), usage: extractUsageSummary(response) };
+      return { body: safeParseModelJson(generated.response.text), usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -406,7 +522,7 @@ async function startServer() {
         untrusted("form_questions", JSON.stringify(questions, null, 2)),
       ].join("\n");
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: prompt,
@@ -427,15 +543,17 @@ async function startServer() {
                       citedFactIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                       missingFactGap: { type: Type.STRING },
                     },
+                    required: ["questionId", "answer", "citedFactIds"],
                   },
                 },
               },
+              required: ["drafts"],
             },
           },
         },
         signal
       );
-      return { body: safeParseModelJson(response.text), usage: extractUsageSummary(response) };
+      return { body: safeParseModelJson(generated.response.text), usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -479,7 +597,7 @@ async function startServer() {
         };
       }
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: [
@@ -500,12 +618,13 @@ async function startServer() {
                 summary: { type: Type.STRING },
                 detectedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
               },
+              required: ["role", "company", "detectedQuestions"],
             },
           },
         },
         signal
       );
-      return { body: { ok: true, ...safeParseModelJson(response.text) }, usage: extractUsageSummary(response) };
+      return { body: { ok: true, ...safeParseModelJson(generated.response.text) }, usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -539,13 +658,13 @@ async function startServer() {
         untrusted("application_context", JSON.stringify(application, null, 2)),
         "",
         body.jobDescription
-          ? `JOB DESCRIPTION:\n${untrusted("job_page", String(body.jobDescription).slice(0, 18000))}\n`
+          ? `JOB DESCRIPTION:\n${untrusted("job_page", String(body.jobDescription).slice(0, 20000))}\n`
           : "",
         "VERIFIED FACT VAULT:",
         JSON.stringify(clampFacts(body.facts), null, 2),
       ].join("\n");
 
-      const response = await generateWithResilience(
+      const generated = await generateWithResilience(
         ai,
         {
           contents: prompt,
@@ -570,9 +689,11 @@ async function startServer() {
                           heading: { type: Type.STRING },
                           bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
                         },
+                        required: ["heading", "bullets"],
                       },
                     },
                   },
+                  required: ["title", "summary", "sections"],
                 },
                 coverLetterDoc: {
                   type: Type.OBJECT,
@@ -583,16 +704,18 @@ async function startServer() {
                     paragraphs: { type: Type.ARRAY, items: { type: Type.STRING } },
                     signOff: { type: Type.STRING },
                   },
+                  required: ["title", "paragraphs", "signOff"],
                 },
                 citedFactIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                 missingFactGap: { type: Type.STRING },
               },
+              required: ["cvDoc", "coverLetterDoc", "citedFactIds"],
             },
           },
         },
         signal
       );
-      return { body: safeParseModelJson(response.text), usage: extractUsageSummary(response) };
+      return { body: safeParseModelJson(generated.response.text), usage: extractUsageSummary(generated.response), model: generated.model };
     })
   );
 
@@ -700,7 +823,20 @@ async function startServer() {
     viteReady = true;
   } else {
     const distDir = path.resolve(ROOT_DIR, "dist");
-    spaRouter.use(express.static(distDir, { index: false, maxAge: "1h" }));
+    spaRouter.use(express.static(distDir, {
+      index: false,
+      maxAge: "1h",
+      setHeaders(res, filePath) {
+        const name = path.basename(filePath);
+        if (name === "sw.js" || name === "manifest.webmanifest") {
+          // Always revalidate so a new release is picked up immediately.
+          res.setHeader("Cache-Control", "no-cache");
+        } else if (/-[A-Za-z0-9_-]{8}\.(?:js|mjs|css)$/.test(name)) {
+          // Vite's content-hashed build output never changes.
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        }
+      },
+    }));
     spaRouter.get("*", (_req, res) => {
       res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distDir, "index.html"));

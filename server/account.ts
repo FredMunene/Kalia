@@ -99,6 +99,7 @@ export class AccountService {
     }
     await this.deletePairings(uid);
     await this.db.collection("admins").doc(uid).delete().catch(() => undefined);
+    await this.db.collection("userLimits").doc(uid).delete().catch(() => undefined);
     await this.auth.deleteUser(uid);
   }
 }

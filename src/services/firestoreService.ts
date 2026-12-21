@@ -140,7 +140,20 @@ export interface UserWorkspaceDocData {
   extensionConnectedAt?: string;
 }
 
-export async function ensureUserWorkspaceDoc(user: User): Promise<void> {
+// First sign-in can trigger this from two places at once (sign-in handler and
+// auth-state listener). Both would see "no doc" and the second create is then
+// rejected by the rules as an update, so share one in-flight call per user.
+const ensuringUserDocs = new Map<string, Promise<void>>();
+
+export function ensureUserWorkspaceDoc(user: User): Promise<void> {
+  const pending = ensuringUserDocs.get(user.uid);
+  if (pending) return pending;
+  const run = ensureUserWorkspaceDocOnce(user).finally(() => ensuringUserDocs.delete(user.uid));
+  ensuringUserDocs.set(user.uid, run);
+  return run;
+}
+
+async function ensureUserWorkspaceDocOnce(user: User): Promise<void> {
   const userPath = `users/${user.uid}`;
   const statsPath = `userStats/${user.uid}`;
 
@@ -358,6 +371,9 @@ export async function upsertApplicationDoc(
     cvDocUrl: clampString(entry.cvDocUrl, 1000),
     coverDocId: clampString(entry.coverDocId, 256),
     coverDocUrl: clampString(entry.coverDocUrl, 1000),
+    // Only written when the caller has it, so edits from other screens (tracker,
+    // sheet import) never blank a saved job description.
+    ...(entry.jobDescription !== undefined ? { jobDescription: clampString(entry.jobDescription, 20000) } : {}),
   };
 
   try {
@@ -631,6 +647,7 @@ export function subscribeToUserWorkspace(
           cvDocUrl: data.cvDocUrl || "",
           coverDocId: data.coverDocId || "",
           coverDocUrl: data.coverDocUrl || "",
+          ...(typeof data.jobDescription === "string" ? { jobDescription: data.jobDescription } : {}),
           // Legacy inline array (read-only); new Q&As come from the savedQAs subcollection.
           savedQAs: Array.isArray(data.savedQAs) ? data.savedQAs : [],
         };

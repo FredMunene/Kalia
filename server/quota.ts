@@ -1,5 +1,6 @@
 import type { Firestore } from "firebase-admin/firestore";
 import { FieldValue } from "firebase-admin/firestore";
+import { HttpError } from "./auth";
 
 export class QuotaExceededError extends Error {
   constructor(message: string, readonly retryAfterSeconds: number) {
@@ -54,9 +55,55 @@ export interface UsageDelta {
   totalTokenCount: number;
 }
 
+export interface ModelUsage {
+  promptTokens: number;
+  outputTokens: number;
+}
+
 export interface DailyLimits {
   requestsPerDay: number;
   tokensPerDay: number;
+}
+
+/**
+ * Per-user override stored by admins in the server-only `userLimits/{uid}`.
+ * A null or missing limit means "use the default"; 0 means unlimited.
+ */
+export interface UserLimitOverride {
+  requestsPerDay?: number | null;
+  tokensPerDay?: number | null;
+  blocked?: boolean;
+  note?: string;
+}
+
+export function effectiveLimits(defaults: DailyLimits, override?: UserLimitOverride | null): DailyLimits & { blocked: boolean } {
+  const pick = (value: number | null | undefined, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+  return {
+    requestsPerDay: pick(override?.requestsPerDay, defaults.requestsPerDay),
+    tokensPerDay: pick(override?.tokensPerDay, defaults.tokensPerDay),
+    blocked: override?.blocked === true,
+  };
+}
+
+/** Validates an admin's limit update; throws HttpError(400) on bad input. */
+export function parseLimitOverride(body: unknown): Required<UserLimitOverride> {
+  const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const limit = (key: string) => {
+    const value = input[key];
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 0 || n > 1_000_000_000) {
+      throw new HttpError(400, `${key} must be a whole number from 0 to 1,000,000,000, or empty for the default.`, "BAD_REQUEST");
+    }
+    return n;
+  };
+  return {
+    requestsPerDay: limit("requestsPerDay"),
+    tokensPerDay: limit("tokensPerDay"),
+    blocked: input.blocked === true,
+    note: typeof input.note === "string" ? input.note.slice(0, 500) : "",
+  };
 }
 
 /**
@@ -72,20 +119,27 @@ export class UsageLedger {
     return this.db.collection("usageDaily").doc(`${uid}_${day}`);
   }
 
-  async reserve(uid: string): Promise<void> {
-    const ref = this.dailyRef(uid);
+  /** Returns the UTC day key of the bucket that was charged; pass it to `record`. */
+  async reserve(uid: string): Promise<string> {
+    const day = utcDayKey();
+    const ref = this.dailyRef(uid, day);
+    const limitsRef = this.db.collection("userLimits").doc(uid);
     await this.db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
+      const [snap, limitSnap] = await Promise.all([tx.get(ref), tx.get(limitsRef)]);
+      const limits = effectiveLimits(this.limits, limitSnap.exists ? (limitSnap.data() as UserLimitOverride) : null);
+      if (limits.blocked) {
+        throw new HttpError(403, "AI features are turned off for your account. Contact support if you think this is a mistake.", "AI_DISABLED_FOR_USER");
+      }
       const data = snap.exists ? snap.data() || {} : {};
       const requests = Number(data.requests || 0);
       const tokens = Number(data.totalTokens || 0);
-      if (this.limits.requestsPerDay > 0 && requests >= this.limits.requestsPerDay) {
+      if (limits.requestsPerDay > 0 && requests >= limits.requestsPerDay) {
         throw new QuotaExceededError(
           "Daily AI request limit reached. It resets at midnight UTC.",
           secondsUntilUtcMidnight()
         );
       }
-      if (this.limits.tokensPerDay > 0 && tokens >= this.limits.tokensPerDay) {
+      if (limits.tokensPerDay > 0 && tokens >= limits.tokensPerDay) {
         throw new QuotaExceededError(
           "Daily AI usage budget reached. It resets at midnight UTC.",
           secondsUntilUtcMidnight()
@@ -95,7 +149,7 @@ export class UsageLedger {
         ref,
         {
           uid,
-          day: utcDayKey(),
+          day,
           requests: FieldValue.increment(1),
           updatedAt: FieldValue.serverTimestamp(),
           // Lets a Firestore TTL policy on `expireAt` clean up old buckets.
@@ -104,26 +158,42 @@ export class UsageLedger {
         { merge: true }
       );
     });
+    return day;
   }
 
-  async record(uid: string, usage: UsageDelta, profile: { email?: string; displayName?: string }) {
+  async record(
+    uid: string,
+    usage: UsageDelta,
+    profile: { email?: string; displayName?: string },
+    model: string,
+    day: string = utcDayKey()
+  ) {
     const prompt = Math.max(0, Math.floor(usage.promptTokenCount || 0));
     const output = Math.max(0, Math.floor(usage.candidatesTokenCount || 0));
     const total = Math.max(0, Math.floor(usage.totalTokenCount || prompt + output));
     if (total === 0) return;
 
-    const batch = this.db.batch();
-    batch.set(
-      this.dailyRef(uid),
+    const modelKey = model.replace(/^models\//, "").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
+    await this.dailyRef(uid, day).set(
       {
+        // Repeated so the bucket stays queryable, deletable and TTL-able even
+        // if it was somehow not created by reserve().
+        uid,
+        day,
+        expireAt: new Date(Date.now() + 35 * 24 * 3600 * 1000),
         promptTokens: FieldValue.increment(prompt),
         outputTokens: FieldValue.increment(output),
         totalTokens: FieldValue.increment(total),
+        modelUsage: {
+          [modelKey]: {
+            promptTokens: FieldValue.increment(prompt),
+            outputTokens: FieldValue.increment(output),
+          },
+        },
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
-    await batch.commit();
 
     const statsRef = this.db.collection("userStats").doc(uid);
     await this.db.runTransaction(async (tx) => {

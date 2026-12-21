@@ -43,8 +43,21 @@ async function getAuth(): Promise<StoredAuth | null> {
 }
 
 async function wipeSession() {
-  await chrome.storage.local.remove(["cj_auth"]);
+  await chrome.storage.local.remove(["cj_auth", "cj_hidden_jobs"]);
   await chrome.storage.session.clear();
+}
+
+/** Reads the user id (sub) from a Firebase ID token issued by Google; no signature check needed here. */
+function uidFromIdToken(idToken: string | undefined): string {
+  try {
+    const payload = idToken?.split(".")[1];
+    if (!payload) return "";
+    const json = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(payload.length / 4) * 4, "=")));
+    const sub = typeof json.sub === "string" ? json.sub : typeof json.user_id === "string" ? json.user_id : "";
+    return /^[A-Za-z0-9_-]{1,128}$/.test(sub) ? sub : "";
+  } catch {
+    return "";
+  }
 }
 
 async function signInWithCustomToken(customToken: string, email: string): Promise<StoredAuth> {
@@ -61,11 +74,16 @@ async function signInWithCustomToken(customToken: string, email: string): Promis
     refreshToken?: string;
     expiresIn?: string;
     localId?: string;
+    error?: { message?: string };
   };
-  if (!res.ok || !data.idToken || !data.refreshToken || !data.localId) {
-    throw new Error("Sign-in failed. Create a new connection code and try again.");
+  // signInWithCustomToken does not return localId; the uid is the ID token's subject.
+  const uid = data.localId || uidFromIdToken(data.idToken);
+  if (!res.ok || !data.idToken || !data.refreshToken || !uid) {
+    const reason = data.error?.message ? ` (${String(data.error.message).slice(0, 120)})` : ` (HTTP ${res.status})`;
+    console.warn("[CareerJogger] signInWithCustomToken failed:", res.status, data.error);
+    throw new Error(`Sign-in failed${reason}. Create a new connection code and try again.`);
   }
-  const auth: StoredAuth = { uid: data.localId, email, refreshToken: data.refreshToken };
+  const auth: StoredAuth = { uid, email, refreshToken: data.refreshToken };
   await chrome.storage.session.clear();
   await chrome.storage.local.set({ cj_auth: auth });
   await chrome.storage.session.set({
@@ -135,12 +153,15 @@ async function getIdToken(force = false): Promise<string> {
 
 async function authedFetch(url: string, init: RequestInit = {}, retried = false): Promise<Response> {
   const token = await getIdToken(retried);
+  // The version header is only for our own API: Google APIs (Firestore, Sheets)
+  // reject unknown headers in the CORS preflight, which surfaces as "Failed to fetch".
+  const ownApi = url.startsWith(CONFIG.apiBaseUrl);
   const res = await fetch(url, {
     ...init,
     headers: {
       ...(init.headers || {}),
       Authorization: `Bearer ${token}`,
-      "X-CJ-Extension-Version": CONFIG.version,
+      ...(ownApi ? { "X-CJ-Extension-Version": CONFIG.version } : {}),
     },
   });
   if (res.status === 401 && !retried) return authedFetch(url, init, true);
@@ -213,13 +234,120 @@ interface LogInput {
   notes: string;
   url: string;
   cvVersion: string;
+  /** Saved job advert text ("Save this job"); stored with the application. */
+  jobDescription?: string;
+  /** Advert URL when it differs from the apply page. */
+  jobUrl?: string;
+  /**
+   * "draft": record the job before applying (Tailor CV), status Not Applied.
+   * "submit" (default): log a submitted application; if `existing` is set the
+   * record made by Tailor CV is marked Submitted instead of creating another.
+   */
+  mode?: "draft" | "submit";
+  existing?: boolean;
+  /** CV / cover letter attached to the form, recorded on the application. */
+  attached?: { cv?: AttachedFile; cover?: AttachedFile };
+}
+
+interface AttachedFile {
+  name: string;
+  fileId: string;
+  url: string;
+}
+
+const DRIVE_ID = /^[A-Za-z0-9_-]{10,200}$/;
+const DRIVE_URL = /^https:\/\/(docs|drive)\.google\.com\//;
+
+/** cvDocId/cvDocUrl/coverDoc* fields for the files that were attached. */
+function attachmentFields(attached: LogInput["attached"]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [kind, prefix] of [["cv", "cvDoc"], ["cover", "coverDoc"]] as const) {
+    const f = attached?.[kind];
+    if (f && typeof f.fileId === "string" && DRIVE_ID.test(f.fileId) && typeof f.url === "string" && DRIVE_URL.test(f.url)) {
+      out[`${prefix}Id`] = f.fileId;
+      out[`${prefix}Url`] = f.url.slice(0, 1000);
+    }
+  }
+  return out;
+}
+
+/** Stores a job description on an application that already exists. */
+async function saveJobDescription(input: { id: string; jobDescription: string }) {
+  const auth = await getAuth();
+  if (!auth) throw new NeedsReconnectError("Connect CareerJogger to your account first.");
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(input.id) || typeof input.jobDescription !== "string") throw new Error("Invalid request.");
+  const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: `${DOC_PATH_PREFIX}/users/${auth.uid}/applications/${input.id}`,
+            fields: encodeFields({ jobDescription: input.jobDescription.slice(0, 20000) }),
+          },
+          updateMask: { fieldPaths: ["jobDescription"] },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`Couldn't save the job description (${res.status}).`);
+  return { ok: true };
+}
+
+/** Marks an application created by Tailor CV as submitted. */
+async function markSubmitted(uid: string, input: LogInput, today: string) {
+  const fields: Record<string, unknown> = {
+    status: "Submitted",
+    submissionDate: today,
+    cvVersion: input.cvVersion.slice(0, 200),
+  };
+  if (input.notes) fields.notes = input.notes.slice(0, 4000);
+  if (input.company) fields.company = input.company.slice(0, 200);
+  if (input.role) fields.role = input.role.slice(0, 200);
+  if (typeof input.jobDescription === "string" && input.jobDescription) fields.jobDescription = input.jobDescription.slice(0, 20000);
+  // The record's main link is the advert; keep the page the form was submitted on too.
+  if (/^https?:\/\//.test(input.url) && input.url !== input.jobUrl) fields.otherLinks = input.url.slice(0, 1000);
+  Object.assign(fields, attachmentFields(input.attached));
+  const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: { name: `${DOC_PATH_PREFIX}/users/${uid}/applications/${input.id}`, fields: encodeFields(fields) },
+          updateMask: { fieldPaths: Object.keys(fields) },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        },
+      ],
+    }),
+  });
+  if (res.ok) return true;
+  if (res.status === 404 || /NOT_FOUND/.test(await res.text())) return false;
+  throw new Error(`Couldn't update the application (${res.status}).`);
 }
 
 async function logApplication(input: LogInput) {
   const auth = await getAuth();
   if (!auth) throw new NeedsReconnectError("Connect CareerJogger to your account first.");
-  if (!/^ext_[a-f0-9]{24}$/.test(input.id)) throw new Error("Invalid record id.");
+  // New records use extension ids; a saved job may point at any existing application.
+  if (!(input.existing ? /^[A-Za-z0-9_-]{1,128}$/ : /^ext_[a-f0-9]{24}$/).test(input.id)) throw new Error("Invalid record id.");
   const today = new Date().toISOString().slice(0, 10);
+  const isDraft = input.mode === "draft";
+  // If the user deleted that application in the web app, log a new one below.
+  if (input.existing && !isDraft && (await markSubmitted(auth.uid, input, today))) {
+    return mirrorToSheet(today, {
+      id: input.id,
+      role: input.role.slice(0, 200),
+      company: input.company.slice(0, 200),
+      siteLink: input.url.slice(0, 1000),
+      notes: input.notes.slice(0, 4000),
+      source: "Chrome Extension",
+    }, false);
+  }
   const record = {
     id: input.id,
     ownerId: auth.uid,
@@ -227,11 +355,11 @@ async function logApplication(input: LogInput) {
     role: input.role.slice(0, 200) || "Application",
     location: "",
     siteLink: input.url.slice(0, 1000),
-    status: "Submitted",
+    status: isDraft ? "Not Applied" : "Submitted",
     cvVersion: input.cvVersion.slice(0, 200),
     notes: input.notes.slice(0, 4000),
     deadline: "",
-    submissionDate: today,
+    submissionDate: isDraft ? "" : today,
     companyProfile: "",
     source: "Chrome Extension",
     otherLinks: "",
@@ -242,7 +370,15 @@ async function logApplication(input: LogInput) {
     cvDocUrl: "",
     coverDocId: "",
     coverDocUrl: "",
+    // Only when saved, so logging without one never writes the field.
+    ...(typeof input.jobDescription === "string" && input.jobDescription
+      ? { jobDescription: input.jobDescription.slice(0, 20000) }
+      : {}),
+    ...attachmentFields(input.attached),
   };
+  if (typeof input.jobUrl === "string" && /^https?:\/\//.test(input.jobUrl) && input.jobUrl !== input.url) {
+    record.otherLinks = input.jobUrl.slice(0, 1000);
+  }
   const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -270,6 +406,15 @@ async function logApplication(input: LogInput) {
     }
   }
 
+  if (isDraft) return { alreadyLogged, sheet: "skipped" as const };
+  return mirrorToSheet(today, record, alreadyLogged);
+}
+
+async function mirrorToSheet(
+  today: string,
+  record: { id: string; role: string; company: string; siteLink: string; notes: string; source: string },
+  alreadyLogged: boolean
+) {
   // Mirror to the user's Google Sheet when Google access is already granted.
   let sheet: "updated" | "skipped" | "failed" = "skipped";
   const { cj_workspace } = await chrome.storage.session.get("cj_workspace");
@@ -367,6 +512,7 @@ type PanelMessage =
   | { type: "cachedWorkspace" }
   | { type: "draft"; payload: unknown }
   | { type: "log"; payload: LogInput }
+  | { type: "saveJobDescription"; payload: { id: string; jobDescription: string } }
   | { type: "exportPdf"; fileId: string; isRawPdf: boolean };
 
 async function status() {
@@ -391,6 +537,8 @@ async function handlePanel(msg: PanelMessage): Promise<unknown> {
       return apiPost("/api/ai/draft-answers", msg.payload);
     case "log":
       return logApplication(msg.payload);
+    case "saveJobDescription":
+      return saveJobDescription(msg.payload);
     case "exportPdf":
       return exportPdf(msg.fileId, msg.isRawPdf);
     default:

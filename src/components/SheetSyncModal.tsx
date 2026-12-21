@@ -7,6 +7,7 @@ import {
   getSpreadsheetMetadata,
 } from "../services/googleWorkspace";
 import { GoogleSignInButton } from "./GoogleSignInButton";
+import { pickSpreadsheet } from "../services/googlePicker";
 
 interface SheetSyncModalProps {
   open: boolean;
@@ -51,12 +52,17 @@ export const SheetSyncModal: React.FC<SheetSyncModalProps> = ({
   if (!open) return null;
 
   const handleConnectExisting = async () => {
-    if (!accessToken || !sheetInput.trim()) return;
+    if (!accessToken) return;
     setBusy(true);
     setErrorMsg(null);
     setInfoMsg(null);
     try {
-      const id = extractSpreadsheetId(sheetInput);
+      // Picking the sheet in Google's chooser is what grants CareerJogger
+      // (drive.file) access to it; a pasted URL alone would be refused.
+      const picked = await pickSpreadsheet(accessToken);
+      if (!picked) return;
+      const id = extractSpreadsheetId(picked.id);
+      setSheetInput(picked.webViewLink || picked.name);
       const meta = await getSpreadsheetMetadata(accessToken, id);
       setAvailableTabs(meta.tabs);
       const pTab = meta.tabs.includes("Target Pipeline")
@@ -189,25 +195,22 @@ export const SheetSyncModal: React.FC<SheetSyncModalProps> = ({
             {/* Option A: Connect Existing */}
             <div className="space-y-2">
               <label className="block text-xs font-semibold text-slate-800">
-                Link Existing Google Sheet (URL or ID)
+                Link an Existing Google Sheet
               </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={sheetInput}
-                  onChange={(e) => setSheetInput(e.target.value)}
-                  placeholder="https://docs.google.com/spreadsheets/d/..."
-                  className="min-w-0 flex-1 rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
-                />
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={handleConnectExisting}
-                  disabled={busy || !sheetInput.trim()}
+                  disabled={busy}
                   className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                 >
-                  Inspect Sheet
+                  Choose Sheet from Drive
                 </button>
+                {sheetInput ? <span className="min-w-0 truncate text-[11px] text-slate-500">{sheetInput}</span> : null}
               </div>
+              <p className="text-[11px] text-slate-500">
+                CareerJogger can only open sheets it created or that you choose here.
+              </p>
             </div>
 
             {/* Option B: Create New */}

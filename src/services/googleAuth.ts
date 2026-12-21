@@ -70,13 +70,10 @@ export async function getAppCheckHeader(): Promise<Record<string, string>> {
 // ---------------------------------------------------------------------------
 // Google Workspace scopes
 // ---------------------------------------------------------------------------
-// drive.file: only files the user creates with CareerJogger or picks in the
-// Google Picker (no restricted full-Drive scope, so no CASA assessment).
-export const GOOGLE_SCOPES = [
-  "https://www.googleapis.com/auth/drive.file",
-  "https://www.googleapis.com/auth/documents",
-  "https://www.googleapis.com/auth/spreadsheets",
-];
+// drive.file only: per-file access to files the user creates with CareerJogger
+// or picks in the Google Picker. It also covers the Docs and Sheets APIs for
+// those files, so no sensitive scope (and no OAuth verification) is needed.
+export const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/drive.file"];
 
 const provider = new GoogleAuthProvider();
 GOOGLE_SCOPES.forEach((s) => provider.addScope(s));
@@ -253,3 +250,18 @@ export const logout = async () => {
   await auth.signOut();
   setAccessToken(null);
 };
+
+/** Plain-language message for Firebase sign-in errors shown on the page. */
+export function signInErrorMessage(err: unknown, fallback = "Google sign-in was cancelled or failed. Please try again."): string {
+  const code = (err as { code?: string } | null)?.code || "";
+  if (code === "auth/popup-blocked") {
+    return "Your browser blocked the Google sign-in window. Allow pop-ups for this site (icon at the right of the address bar), then click Sign in again.";
+  }
+  if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+    return "The Google sign-in window was closed before finishing. Click Sign in to try again.";
+  }
+  if (code === "auth/network-request-failed") {
+    return "Couldn't reach Google. Check your connection and try again.";
+  }
+  return err instanceof Error && !/^Firebase: Error \(auth\//.test(err.message) ? err.message : fallback;
+}

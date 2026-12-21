@@ -38,6 +38,8 @@ export interface ApplicationLogEntry {
   cvDocUrl?: string;
   coverDocId?: string;
   coverDocUrl?: string;
+  /** Job description saved from the advert (extension "Save this job" or the studio). */
+  jobDescription?: string;
   savedQAs?: SavedQA[];
 }
 

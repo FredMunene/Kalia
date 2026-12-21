@@ -1,0 +1,15 @@
+node_modules
+dist
+dist-server
+dist-extension
+*.zip
+.env
+.env.local
+.env.*.local
+.git
+.github
+coverage
+tests
+extension
+docs
+*.log

@@ -20,7 +20,6 @@ export const FIRESTORE_ROOT = `https://firestore.googleapis.com/v1/projects/${CO
 
 export const DOC_PATH_PREFIX = `projects/${CONFIG.projectId}/databases/${CONFIG.databaseId}/documents`;
 
-export const GOOGLE_SCOPES = [
-  "https://www.googleapis.com/auth/drive.file",
-  "https://www.googleapis.com/auth/spreadsheets",
-];
+// drive.file covers Sheets API calls on the tracker sheet CareerJogger created
+// or the user picked; no sensitive scope needed.
+export const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/drive.file"];
