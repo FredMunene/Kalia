@@ -244,8 +244,12 @@ function jobInfo(): JobInfo {
   }
   const meta = (name: string) =>
     str(document.querySelector<HTMLMetaElement>(`meta[property="${name}"], meta[name="${name}"]`)?.content);
-  const main = document.querySelector<HTMLElement>('main, article, [role="main"]');
-  const raw = description.length > 300 ? description : main?.innerText || document.body?.innerText || "";
+  // Best source first: the site's own structured description; else the main
+  // content area if it holds real text; else the whole page.
+  const mainText = document.querySelector<HTMLElement>('main, article, [role="main"]')?.innerText || "";
+  const bodyText = document.body?.innerText || "";
+  const structured = description.trim().length >= 150;
+  const raw = structured ? description : mainText.trim().length >= 800 ? mainText : bodyText;
   const text = raw
     .replace(/[ \t\u00a0]+/g, " ")
     .replace(/\s*\n\s*/g, "\n")
@@ -260,7 +264,7 @@ function jobInfo(): JobInfo {
     company: (company || meta("og:site_name")).slice(0, 200),
     location: jobLocation.slice(0, 200),
     text,
-    structured: description.length > 300,
+    structured,
     formFields,
     url: location.href,
   };

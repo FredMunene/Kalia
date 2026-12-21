@@ -55,6 +55,14 @@ describe("jobInfo", () => {
     expect(cj().looksLikeAdvert()).toBe(false);
   });
 
+  it("uses the whole page when the main area is short and there is no structured data", () => {
+    document.body.innerHTML = `<main>Apply</main><div class="job">${"Design and ship backend services. ".repeat(40)}</div>`;
+    const info = cj().jobInfo();
+    expect(info.structured).toBe(false);
+    expect(info.text).toContain("Design and ship backend services.");
+    expect(info.text.length).toBeGreaterThan(1000);
+  });
+
   it("ignores malformed JSON-LD and caps text at 20,000 characters", () => {
     const ld = document.createElement("script");
     ld.type = "application/ld+json";

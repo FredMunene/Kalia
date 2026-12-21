@@ -230,7 +230,7 @@ async function inject(): Promise<boolean> {
     return true;
   } catch {
     const origin = new URL(tabUrl).origin;
-    $("accessText").textContent = `CareerJogger needs your permission to read forms on ${hostOf(tabUrl)}.`;
+    $("accessText").textContent = `CareerJogger needs your permission to read this page on ${hostOf(tabUrl)} (to save the job or fill the form).`;
     $("grantBtn").dataset.origin = origin;
     $("accessBox").classList.remove("hidden");
     $("fillStatus").textContent = "";
@@ -427,6 +427,7 @@ function renderSavedJob() {
       return o;
     })
   );
+  if (savedJobs.some((j) => sameUrl(j.url, tabUrl))) $("jobBox").classList.remove("suggest");
   if (!savedJob) return;
   $("jobTitle").textContent = [savedJob.title, savedJob.company].filter(Boolean).join(" · ") || "Job advert";
   const words = savedJob.text.split(/\s+/).filter(Boolean).length;
@@ -481,12 +482,33 @@ function sameUrl(a: string, b: string): boolean {
   return Boolean(a && b) && clean(a) === clean(b);
 }
 
-async function saveJobFromPage(button: HTMLButtonElement) {
+/**
+ * Asks for access to the current site. Must be called synchronously from the
+ * click handler: Chrome only shows the prompt during a user gesture. Resolves
+ * immediately (no prompt) when access was already granted.
+ */
+function requestSiteAccess(): Promise<boolean> {
+  if (!/^https?:/.test(tabUrl)) return Promise.resolve(false);
+  return chrome.permissions.request({ origins: [`${new URL(tabUrl).origin}/*`] }).catch(() => false);
+}
+
+async function saveJobFromPage(button: HTMLButtonElement, access: Promise<boolean>) {
   const original = button.textContent;
   button.disabled = true;
   button.textContent = "Saving…";
   try {
-    if (!(await inject())) return;
+    if (!/^https?:/.test(tabUrl)) {
+      banner("Open the job advert in this tab first, then click Save this job.");
+      return;
+    }
+    if (!(await access)) {
+      banner(`CareerJogger needs your permission to read ${hostOf(tabUrl)}. Click Save this job again and choose Allow.`);
+      return;
+    }
+    if (!(await inject())) {
+      banner(`Couldn't read ${hostOf(tabUrl)}. Reload the page and try again.`);
+      return;
+    }
     const info = await readJobInfo();
     if (!info || info.text.length < 200) {
       banner("Couldn't find a job description on this page. Open the job advert itself and try again.");
@@ -731,8 +753,9 @@ async function init() {
 
   $("factSearch").addEventListener("input", renderFacts);
 
-  $("saveJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("saveJobBtn")));
-  $("replaceJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("replaceJobBtn")));
+  // requestSiteAccess() runs synchronously in the click so Chrome can show its prompt.
+  $("saveJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("saveJobBtn"), requestSiteAccess()));
+  $("replaceJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("replaceJobBtn"), requestSiteAccess()));
   $("clearJobBtn").addEventListener("click", async () => {
     // Removes it from this panel only; the application stays in CareerJogger.
     savedJobs = savedJobs.filter((j) => j.appId !== savedJob?.appId);
