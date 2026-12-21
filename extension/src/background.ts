@@ -43,7 +43,7 @@ async function getAuth(): Promise<StoredAuth | null> {
 }
 
 async function wipeSession() {
-  await chrome.storage.local.remove(["cj_auth"]);
+  await chrome.storage.local.remove(["cj_auth", "cj_hidden_jobs"]);
   await chrome.storage.session.clear();
 }
 

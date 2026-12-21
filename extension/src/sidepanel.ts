@@ -21,6 +21,9 @@ interface AppRecord {
   siteLink?: string;
   location?: string;
   notes?: string;
+  status?: string;
+  jobDescription?: string;
+  updatedAt?: string;
 }
 interface GenDoc {
   id: string;
@@ -172,6 +175,7 @@ async function loadWorkspace(fresh: boolean) {
     workspace = await bg<Workspace>({ type: "loadWorkspace" });
     renderAccount();
     renderFacts();
+    await restoreSavedJobs();
   } catch (err) {
     $("account").textContent = workspace ? `Offline copy · ${workspace.email}` : "Couldn't load your account";
     banner((err as Error).message);
@@ -408,7 +412,38 @@ function downloadPdf(base64: string, fileName: string) {
 // the moment it is saved, so nothing is lost when you move to another job.
 // The panel keeps the recent ones for this browser session to switch between.
 const MAX_SAVED_JOBS = 10;
+/** Jobs the user removed from the panel (ids only), so restoring doesn't bring them back. */
+const HIDDEN_JOBS_KEY = "cj_hidden_jobs";
 let savedJobs: SavedJob[] = [];
+/** A page that looked like a form: a second click on Save saves it anyway. */
+let confirmFormSaveUrl = "";
+
+/**
+ * Session storage is wiped when the browser closes or the extension reloads,
+ * so rebuild the list from applications saved with a job description that
+ * haven't been submitted yet. The database is the source of truth.
+ */
+async function restoreSavedJobs() {
+  if (!workspace) return;
+  const hidden = new Set(((await chrome.storage.local.get(HIDDEN_JOBS_KEY))[HIDDEN_JOBS_KEY] as string[] | undefined) || []);
+  const known = new Set(savedJobs.map((j) => j.appId));
+  const restored = workspace.apps
+    .filter((a) => a.jobDescription && a.status === "Not Applied" && !known.has(a.id) && !hidden.has(a.id))
+    .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
+    .map<SavedJob>((a) => ({
+      appId: a.id,
+      title: a.role || "Job",
+      company: a.company || "",
+      location: a.location || "",
+      text: a.jobDescription || "",
+      url: a.siteLink || "",
+      savedAt: Date.parse(a.updatedAt || "") || 0,
+    }));
+  if (restored.length === 0) return;
+  savedJobs = [...savedJobs, ...restored].sort((a, b) => b.savedAt - a.savedAt).slice(0, MAX_SAVED_JOBS);
+  if (!savedJob) savedJob = savedJobs[0] || null;
+  await persistSavedJobs();
+}
 
 async function loadSavedJob() {
   const got = await chrome.storage.session.get([SAVED_JOBS_KEY, ACTIVE_JOB_KEY]);
@@ -541,6 +576,14 @@ async function saveJobFromPage(button: HTMLButtonElement, access: Promise<boolea
       banner("Couldn't find a job description on this page. Open the job advert itself and try again.");
       return;
     }
+    if (!info.structured && info.formFields >= 3 && confirmFormSaveUrl !== info.url) {
+      confirmFormSaveUrl = info.url;
+      banner(
+        `This page looks like an application form (${info.formFields} fields), not the job advert. Save the advert page instead, or click ${original} again to save this page anyway.`
+      );
+      return;
+    }
+    confirmFormSaveUrl = "";
     const already = savedJobs.find((j) => sameUrl(j.url, info.url));
     if (already) {
       savedJob = already;
@@ -804,7 +847,13 @@ async function init() {
   $("replaceJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("replaceJobBtn"), requestSiteAccess()));
   $("clearJobBtn").addEventListener("click", async () => {
     // Removes it from this panel only; the application stays in CareerJogger.
-    savedJobs = savedJobs.filter((j) => j.appId !== savedJob?.appId);
+    const removedId = savedJob?.appId;
+    if (removedId) {
+      const got = await chrome.storage.local.get(HIDDEN_JOBS_KEY);
+      const hidden = ((got[HIDDEN_JOBS_KEY] as string[] | undefined) || []).filter((id) => id !== removedId);
+      await chrome.storage.local.set({ [HIDDEN_JOBS_KEY]: [removedId, ...hidden].slice(0, 200) });
+    }
+    savedJobs = savedJobs.filter((j) => j.appId !== removedId);
     savedJob = savedJobs[0] || null;
     await persistSavedJobs();
     banner("Removed from this panel. It's still in your applications.", true);
