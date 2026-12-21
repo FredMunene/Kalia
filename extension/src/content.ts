@@ -15,6 +15,10 @@ interface ScannedField {
   value: string;
   isLongForm: boolean;
   maxLength?: number;
+  /** Heading of the form section the field sits in, e.g. "Referee 1". */
+  section: string;
+  /** The field asks about someone else (a referee, emergency contact): never fill it with the user's details. */
+  aboutOther: boolean;
 }
 
 interface ScanResult {
@@ -57,11 +61,40 @@ function getFieldLabel(el: Element): string {
     const lbl = wrap?.querySelector("label, .label, legend, h3, h4");
     if (lbl && lbl !== el) labelText = textOf(lbl);
   }
-  return [labelText, labelledBy, aria, placeholder, el.getAttribute("name") || ""]
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 500);
+  // Sites often point several of these at the same text; keep each once.
+  const parts: string[] = [];
+  for (const raw of [labelText, labelledBy, aria, placeholder, el.getAttribute("name") || ""]) {
+    const part = raw.replace(/\s+/g, " ").trim();
+    if (!part) continue;
+    const joined = parts.join(" ").toLowerCase();
+    if (joined.includes(part.toLowerCase())) continue;
+    parts.push(part);
+  }
+  return parts.join(" ").slice(0, 500);
+}
+
+const FIELD_SELECTOR = 'input:not([type="hidden"]), textarea, select';
+// Sections about another person. Labels use a narrower list so "Job reference" is not caught.
+const OTHER_PERSON_SECTION = /\b(referees?|references?|recommenders?|emergency contacts?|next of kin|guardians?|parents?|spouse|partner details)\b/i;
+const OTHER_PERSON_LABEL = /\b(referees?|recommender|emergency contact|next of kin)\b/i;
+
+/**
+ * The nearest section heading before a field. Question titles (headings that
+ * share a container with an input) are skipped, so for Google Forms this is
+ * the section title ("Referee 1"), and for plain forms the last h1–h5/legend.
+ */
+function sectionHeading(el: Element): string {
+  const own = el.closest('[role="listitem"], .form-group, .field, .application-question, li');
+  let found = "";
+  for (const h of Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, [role="heading"], legend'))) {
+    if (!(h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) break;
+    if (own?.contains(h)) continue;
+    const box = h.closest('[role="listitem"], .form-group, .field, .application-question');
+    if (box && box.querySelector(FIELD_SELECTOR)) continue;
+    const text = textOf(h).replace(/\s+/g, " ");
+    if (text) found = text;
+  }
+  return found.slice(0, 200);
 }
 
 function ensureId(el: Element): string {
@@ -93,7 +126,10 @@ function scan(): ScanResult {
     if (!isVisible(el) || el.disabled || (el as HTMLInputElement).readOnly) return;
     const tag = el.tagName.toLowerCase();
     const maxLength = "maxLength" in el && el.maxLength > 0 ? el.maxLength : undefined;
+    const section = sectionHeading(el);
     fields.push({
+      section,
+      aboutOther: OTHER_PERSON_SECTION.test(section) || OTHER_PERSON_LABEL.test(label),
       id: ensureId(el),
       tag,
       type: (el as HTMLInputElement).type || tag,
@@ -149,14 +185,20 @@ function fill(id: string, fingerprint: string, value: string, scroll: boolean) {
 
 function autofill(profile: Profile) {
   let filled = 0;
+  let skippedOther = 0;
   for (const f of scan().fields) {
     if (f.isLongForm) continue;
     const el = findField(f.id);
     if (!el || el.value.trim()) continue;
     const val = matchStandardProfileValue(f.label, profile);
-    if (val && setNativeValue(el, val)) filled++;
+    if (!val) continue;
+    if (f.aboutOther) {
+      skippedOther++;
+      continue;
+    }
+    if (setNativeValue(el, val)) filled++;
   }
-  return { filled };
+  return { filled, skippedOther };
 }
 
 function attach(id: string, fileName: string, mimeType: string, base64: string) {

@@ -47,6 +47,8 @@ interface ScannedField {
   value: string;
   isLongForm: boolean;
   maxLength?: number;
+  section?: string;
+  aboutOther?: boolean;
 }
 interface FrameScan {
   frameId: number;
@@ -623,7 +625,15 @@ function renderQuestions() {
     for (const q of frame.fields.filter((f) => f.isLongForm)) {
       const k = key(frame.frameId, q.id);
       const item = el("div", "item");
+      if (q.section) item.append(el("div", "item-meta", q.section));
       item.append(el("div", "item-title", q.label));
+      if (q.aboutOther) {
+        item.append(
+          el("div", "gap", "This question is about another person (for example your referee). Answer it yourself; CareerJogger won't draft or fill it.")
+        );
+        box.append(item);
+        continue;
+      }
       const area = el("textarea", "input");
       area.rows = 4;
       area.placeholder = "Draft appears here for you to review and edit…";
@@ -759,20 +769,26 @@ async function init() {
   $("autofillBtn").addEventListener("click", async () => {
     if (!workspace) return;
     let filled = 0;
+    let skippedOther = 0;
     for (const f of frames) {
       const res = (await runInFrame(
         f.frameId,
         ((p: Profile) => (globalThis as unknown as { __cj: { autofill: (x: Profile) => unknown } }).__cj.autofill(p)) as never,
         [workspace.profile]
-      )) as { filled: number } | null;
+      )) as { filled: number; skippedOther?: number } | null;
       filled += res?.filled || 0;
+      skippedOther += res?.skippedOther || 0;
     }
-    $("fillStatus").textContent = `Filled ${filled} profile field(s). Empty fields only; nothing was overwritten.`;
+    $("fillStatus").textContent =
+      `Filled ${filled} profile field(s). Empty fields only; nothing was overwritten.` +
+      (skippedOther ? ` Skipped ${skippedOther} field(s) about your referee or another person; fill those yourself.` : "");
   });
 
   $("draftAllBtn").addEventListener("click", () => {
     const targets = frames.flatMap((frame) =>
-      frame.fields.filter((f) => f.isLongForm && !drafts.get(key(frame.frameId, f.id))?.answer).map((field) => ({ frame, field }))
+      frame.fields
+        .filter((f) => f.isLongForm && !f.aboutOther && !drafts.get(key(frame.frameId, f.id))?.answer)
+        .map((field) => ({ frame, field }))
     );
     if (targets.length === 0) {
       banner("No unanswered written questions found on this page.");
