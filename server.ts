@@ -658,7 +658,7 @@ async function startServer() {
         untrusted("application_context", JSON.stringify(application, null, 2)),
         "",
         body.jobDescription
-          ? `JOB DESCRIPTION:\n${untrusted("job_page", String(body.jobDescription).slice(0, 18000))}\n`
+          ? `JOB DESCRIPTION:\n${untrusted("job_page", String(body.jobDescription).slice(0, 20000))}\n`
           : "",
         "VERIFIED FACT VAULT:",
         JSON.stringify(clampFacts(body.facts), null, 2),

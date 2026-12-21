@@ -234,6 +234,47 @@ interface LogInput {
   notes: string;
   url: string;
   cvVersion: string;
+  /** Saved job advert text ("Save this job"); stored with the application. */
+  jobDescription?: string;
+  /** Advert URL when it differs from the apply page. */
+  jobUrl?: string;
+  /**
+   * "draft": record the job before applying (Tailor CV), status Not Applied.
+   * "submit" (default): log a submitted application; if `existing` is set the
+   * record made by Tailor CV is marked Submitted instead of creating another.
+   */
+  mode?: "draft" | "submit";
+  existing?: boolean;
+}
+
+/** Marks an application created by Tailor CV as submitted. */
+async function markSubmitted(uid: string, input: LogInput, today: string) {
+  const fields: Record<string, unknown> = {
+    status: "Submitted",
+    submissionDate: today,
+    cvVersion: input.cvVersion.slice(0, 200),
+  };
+  if (input.notes) fields.notes = input.notes.slice(0, 4000);
+  if (input.company) fields.company = input.company.slice(0, 200);
+  if (input.role) fields.role = input.role.slice(0, 200);
+  if (typeof input.jobDescription === "string" && input.jobDescription) fields.jobDescription = input.jobDescription.slice(0, 20000);
+  const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: { name: `${DOC_PATH_PREFIX}/users/${uid}/applications/${input.id}`, fields: encodeFields(fields) },
+          updateMask: { fieldPaths: Object.keys(fields) },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        },
+      ],
+    }),
+  });
+  if (res.ok) return true;
+  if (res.status === 404 || /NOT_FOUND/.test(await res.text())) return false;
+  throw new Error(`Couldn't update the application (${res.status}).`);
 }
 
 async function logApplication(input: LogInput) {
@@ -241,6 +282,18 @@ async function logApplication(input: LogInput) {
   if (!auth) throw new NeedsReconnectError("Connect CareerJogger to your account first.");
   if (!/^ext_[a-f0-9]{24}$/.test(input.id)) throw new Error("Invalid record id.");
   const today = new Date().toISOString().slice(0, 10);
+  const isDraft = input.mode === "draft";
+  // If the user deleted that application in the web app, log a new one below.
+  if (input.existing && !isDraft && (await markSubmitted(auth.uid, input, today))) {
+    return mirrorToSheet(today, {
+      id: input.id,
+      role: input.role.slice(0, 200),
+      company: input.company.slice(0, 200),
+      siteLink: input.url.slice(0, 1000),
+      notes: input.notes.slice(0, 4000),
+      source: "Chrome Extension",
+    }, false);
+  }
   const record = {
     id: input.id,
     ownerId: auth.uid,
@@ -248,11 +301,11 @@ async function logApplication(input: LogInput) {
     role: input.role.slice(0, 200) || "Application",
     location: "",
     siteLink: input.url.slice(0, 1000),
-    status: "Submitted",
+    status: isDraft ? "Not Applied" : "Submitted",
     cvVersion: input.cvVersion.slice(0, 200),
     notes: input.notes.slice(0, 4000),
     deadline: "",
-    submissionDate: today,
+    submissionDate: isDraft ? "" : today,
     companyProfile: "",
     source: "Chrome Extension",
     otherLinks: "",
@@ -263,7 +316,14 @@ async function logApplication(input: LogInput) {
     cvDocUrl: "",
     coverDocId: "",
     coverDocUrl: "",
+    // Only when saved, so logging without one never writes the field.
+    ...(typeof input.jobDescription === "string" && input.jobDescription
+      ? { jobDescription: input.jobDescription.slice(0, 20000) }
+      : {}),
   };
+  if (typeof input.jobUrl === "string" && /^https?:\/\//.test(input.jobUrl) && input.jobUrl !== input.url) {
+    record.otherLinks = input.jobUrl.slice(0, 1000);
+  }
   const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -291,6 +351,15 @@ async function logApplication(input: LogInput) {
     }
   }
 
+  if (isDraft) return { alreadyLogged, sheet: "skipped" as const };
+  return mirrorToSheet(today, record, alreadyLogged);
+}
+
+async function mirrorToSheet(
+  today: string,
+  record: { id: string; role: string; company: string; siteLink: string; notes: string; source: string },
+  alreadyLogged: boolean
+) {
   // Mirror to the user's Google Sheet when Google access is already granted.
   let sheet: "updated" | "skipped" | "failed" = "skipped";
   const { cj_workspace } = await chrome.storage.session.get("cj_workspace");

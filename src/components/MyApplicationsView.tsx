@@ -144,7 +144,17 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
   const [customCompany, setCustomCompany] = useState(selectedRole?.company || "");
   const [customRole, setCustomRole] = useState(selectedRole?.role || "");
   const [jobUrl, setJobUrl] = useState(selectedRole?.siteLink || "");
-  const [jobDescription, setJobDescription] = useState("");
+  const [jobDescription, setJobDescription] = useState(selectedRole?.jobDescription || "");
+  // Load the saved job description (e.g. from the extension's "Save this job")
+  // whenever a different application is opened, including after a deep link
+  // where the applications list arrives after the first render.
+  React.useEffect(() => {
+    if (selectedRole) {
+      setJobDescription(selectedRole.jobDescription || "");
+      if (selectedRole.siteLink) setJobUrl(selectedRole.siteLink);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRole?.id]);
   const [activeDocTab, setActiveDocTab] = useState<"cv" | "coverLetter" | "qa">("cv");
 
   const defaultContactLine = [
@@ -504,10 +514,13 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
       }
       if (data.missingFactGap) setMissingGap(data.missingFactGap);
 
-      if (selectedRole && data.usage?.totalTokenCount) {
+      // Keep the job description with the application so it is reused next time.
+      const jdChanged = selectedRole && jobDescription !== (selectedRole.jobDescription || "");
+      if (selectedRole && (data.usage?.totalTokenCount || jdChanged)) {
         await onUpdateApplication({
           ...selectedRole,
-          tokensUsed: (selectedRole.tokensUsed || 0) + data.usage.totalTokenCount,
+          tokensUsed: (selectedRole.tokensUsed || 0) + (data.usage?.totalTokenCount || 0),
+          ...(jdChanged ? { jobDescription: jobDescription.slice(0, 20000) } : {}),
         });
       }
 
@@ -1146,8 +1159,11 @@ export const MyApplicationsView: React.FC<MyApplicationsViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-600">
-                  Job Description / Role Priorities
+                <label className="flex items-center justify-between text-xs font-medium text-slate-600">
+                  <span>Job Description / Role Priorities</span>
+                  {selectedRole?.jobDescription ? (
+                    <span className="font-normal text-emerald-700">Saved with this application</span>
+                  ) : null}
                 </label>
                 <textarea
                   rows={5}

@@ -181,4 +181,95 @@ function pageText(): string {
   return (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 15000);
 }
 
-(globalThis as unknown as { __cj: unknown }).__cj = { scan, fill, autofill, attach, pageText };
+interface JobInfo {
+  title: string;
+  company: string;
+  location: string;
+  text: string;
+  structured: boolean;
+  formFields: number;
+  url: string;
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+/** HTML from JSON-LD to plain text. DOMParser builds an inert document: no scripts run. */
+function htmlToText(html: string): string {
+  const withBreaks = html.replace(/<\s*(br|\/p|\/li|\/h[1-6]|\/div)\b[^>]*>/gi, "\n");
+  return new DOMParser().parseFromString(withBreaks, "text/html").body.textContent || "";
+}
+
+function findJobPosting(node: unknown): Record<string, unknown> | null {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const n of node) {
+      const hit = findJobPosting(n);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const obj = node as Record<string, unknown>;
+  const type = obj["@type"];
+  if (type === "JobPosting" || (Array.isArray(type) && type.includes("JobPosting"))) return obj;
+  return findJobPosting(obj["@graph"]);
+}
+
+/**
+ * Reads the job advert on this page. Prefers schema.org JobPosting data, which
+ * most job boards publish; otherwise the page's main text. Only returned to the
+ * side panel; nothing is sent anywhere until the user clicks "Save this job".
+ */
+function jobInfo(): JobInfo {
+  let title = "";
+  let company = "";
+  let jobLocation = "";
+  let description = "";
+  for (const script of Array.from(document.querySelectorAll('script[type="application/ld+json"]'))) {
+    try {
+      const job = findJobPosting(JSON.parse(script.textContent || ""));
+      if (!job) continue;
+      title = str(job.title);
+      const org = job.hiringOrganization as Record<string, unknown> | undefined;
+      company = str(org?.name);
+      const loc = (Array.isArray(job.jobLocation) ? job.jobLocation[0] : job.jobLocation) as Record<string, unknown> | undefined;
+      const addr = loc?.address as Record<string, unknown> | undefined;
+      jobLocation = [str(addr?.addressLocality), str(addr?.addressCountry)].filter(Boolean).join(", ");
+      description = htmlToText(str(job.description));
+      break;
+    } catch {
+      // Malformed JSON-LD: ignore and fall back to page text.
+    }
+  }
+  const meta = (name: string) =>
+    str(document.querySelector<HTMLMetaElement>(`meta[property="${name}"], meta[name="${name}"]`)?.content);
+  const main = document.querySelector<HTMLElement>('main, article, [role="main"]');
+  const raw = description.length > 300 ? description : main?.innerText || document.body?.innerText || "";
+  const text = raw
+    .replace(/[ \t\u00a0]+/g, " ")
+    .replace(/\s*\n\s*/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 20000);
+  const formFields = document.querySelectorAll(
+    'input:not([type="hidden"]):not([type="search"]):not([type="submit"]):not([type="button"]), textarea, select'
+  ).length;
+  return {
+    title: (title || meta("og:title") || document.title).slice(0, 200),
+    company: (company || meta("og:site_name")).slice(0, 200),
+    location: jobLocation.slice(0, 200),
+    text,
+    structured: description.length > 300,
+    formFields,
+    url: location.href,
+  };
+}
+
+/** Only a yes/no leaves the page: whether it looks like a job advert rather than a form. */
+function looksLikeAdvert(): boolean {
+  const info = jobInfo();
+  return info.structured || (info.text.length > 1500 && info.formFields <= 3);
+}
+
+(globalThis as unknown as { __cj: unknown }).__cj = { scan, fill, autofill, attach, pageText, jobInfo, looksLikeAdvert };

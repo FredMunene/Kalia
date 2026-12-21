@@ -239,6 +239,33 @@ describe("facts and applications", () => {
   it("blocks ownerId swaps", async () => {
     await assertFails(updateDoc(doc(verified("alice"), "users/alice/applications/a1"), { ownerId: "mallory", updatedAt: serverTimestamp() }));
   });
+
+  it("stores a saved job description with the application, up to 20,000 characters", async () => {
+    const db = verified("alice");
+    await assertSucceeds(setDoc(doc(db, "users/alice/applications/a2"), application("a2", "alice", { jobDescription: "x".repeat(20000) })));
+    await assertFails(setDoc(doc(db, "users/alice/applications/a3"), application("a3", "alice", { jobDescription: "x".repeat(20001) })));
+    await assertFails(setDoc(doc(db, "users/alice/applications/a4"), application("a4", "alice", { jobDescription: 42 })));
+  });
+
+  it("updates the job description and status on a fully populated application", async () => {
+    const s = (n: number) => "x".repeat(n);
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), "users/alice/applications/full"), {
+        ...application("full", "alice"),
+        location: s(40), siteLink: s(200), cvVersion: s(40), notes: s(1000), deadline: s(10), submissionDate: s(10),
+        companyProfile: s(500), source: s(20), otherLinks: s(200), interviewPrep: s(1000), matchScore: 80, tokensUsed: 5000,
+        cvDocId: s(44), cvDocUrl: s(90), coverDocId: s(44), coverDocUrl: s(90), jobDescription: s(15000),
+        createdAt: Timestamp.now(), updatedAt: Timestamp.now(),
+      });
+    });
+    const db = verified("alice");
+    const ref = doc(db, "users/alice/applications/full");
+    await assertSucceeds(updateDoc(ref, { jobDescription: s(19000), status: "Submitted", submissionDate: "2026-12-21", updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { jobDescription: s(20001), updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { status: 7, updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(ref, { jobDescription: "ok", updatedAt: Timestamp.fromDate(new Date(2000, 1, 1)) }));
+    await assertFails(updateDoc(doc(verified("bob"), "users/alice/applications/full"), { jobDescription: "x", updatedAt: serverTimestamp() }));
+  });
 });
 
 describe("userStats", () => {

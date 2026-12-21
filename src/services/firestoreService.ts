@@ -371,6 +371,9 @@ export async function upsertApplicationDoc(
     cvDocUrl: clampString(entry.cvDocUrl, 1000),
     coverDocId: clampString(entry.coverDocId, 256),
     coverDocUrl: clampString(entry.coverDocUrl, 1000),
+    // Only written when the caller has it, so edits from other screens (tracker,
+    // sheet import) never blank a saved job description.
+    ...(entry.jobDescription !== undefined ? { jobDescription: clampString(entry.jobDescription, 20000) } : {}),
   };
 
   try {
@@ -644,6 +647,7 @@ export function subscribeToUserWorkspace(
           cvDocUrl: data.cvDocUrl || "",
           coverDocId: data.coverDocId || "",
           coverDocUrl: data.coverDocUrl || "",
+          ...(typeof data.jobDescription === "string" ? { jobDescription: data.jobDescription } : {}),
           // Legacy inline array (read-only); new Q&As come from the savedQAs subcollection.
           savedQAs: Array.isArray(data.savedQAs) ? data.savedQAs : [],
         };

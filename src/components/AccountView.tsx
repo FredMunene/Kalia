@@ -92,7 +92,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
       <section className="rounded-lg border border-slate-200 p-5 space-y-3">
         <h2 className="text-sm font-semibold text-slate-900">What CareerJogger stores</h2>
         <ul className="list-disc space-y-1 pl-5 text-xs leading-relaxed text-slate-600">
-          <li>Your profile, career facts, applications and saved answers, in Google Cloud Firestore, readable only by you.</li>
+          <li>Your profile, career facts, applications (including any saved job description) and saved answers, in Google Cloud Firestore, readable only by you.</li>
           <li>Generated CVs, cover letters and your tracker sheet, in <em>your</em> Google Drive. CareerJogger can only open files it created or that you picked.</li>
           <li>Daily AI usage counts, to enforce fair-use limits.</li>
           <li>Text you send for drafting is processed by Google Gemini and is not used to train models under the paid API terms.</li>

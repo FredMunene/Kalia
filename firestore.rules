@@ -223,7 +223,7 @@ service cloud.firestore {
           'status', 'cvVersion', 'notes', 'deadline', 'submissionDate',
           'companyProfile', 'source', 'otherLinks', 'interviewPrep',
           'matchScore', 'tokensUsed', 'cvDocId', 'cvDocUrl',
-          'coverDocId', 'coverDocUrl', 'createdAt', 'updatedAt'
+          'coverDocId', 'coverDocUrl', 'jobDescription', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.id == applicationId
@@ -248,31 +248,43 @@ service cloud.firestore {
         && isOptionalStringMax(data, 'cvDocUrl', 1000)
         && isOptionalStringMax(data, 'coverDocId', 256)
         && isOptionalStringMax(data, 'coverDocUrl', 1000)
+        && isOptionalStringMax(data, 'jobDescription', 20000)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidJobApplicationUpdate(data) {
-      return (!('company' in data) || isStringMax(data.company, 200))
-        && (!('role' in data) || isStringMax(data.role, 200))
-        && (!('location' in data) || isStringMax(data.location, 200))
-        && (!('siteLink' in data) || isStringMax(data.siteLink, 1000))
-        && (!('status' in data) || isStringMax(data.status, 64))
-        && (!('cvVersion' in data) || isStringMax(data.cvVersion, 200))
-        && (!('notes' in data) || isStringMax(data.notes, 4000))
-        && (!('deadline' in data) || isStringMax(data.deadline, 64))
-        && (!('submissionDate' in data) || isStringMax(data.submissionDate, 64))
-        && (!('companyProfile' in data) || isStringMax(data.companyProfile, 2000))
-        && (!('source' in data) || isStringMax(data.source, 200))
-        && (!('otherLinks' in data) || isStringMax(data.otherLinks, 1000))
-        && (!('interviewPrep' in data) || isStringMax(data.interviewPrep, 4000))
-        && (!('matchScore' in data) || (data.matchScore is number && data.matchScore >= 0 && data.matchScore <= 100))
-        && (!('tokensUsed' in data) || (data.tokensUsed is number && data.tokensUsed >= 0 && data.tokensUsed <= 100000000))
-        && (!('cvDocId' in data) || isStringMax(data.cvDocId, 256))
-        && (!('cvDocUrl' in data) || isStringMax(data.cvDocUrl, 1000))
-        && (!('coverDocId' in data) || isStringMax(data.coverDocId, 256))
-        && (!('coverDocUrl' in data) || isStringMax(data.coverDocUrl, 1000))
-        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    // Validates only the fields an update changes (unchanged fields were
+    // validated when written); keeps full documents under the rules
+    // evaluation limit.
+    function isValidJobApplicationChange(keys, data) {
+      return keys.hasOnly([
+          'company', 'role', 'location', 'siteLink', 'status',
+          'cvVersion', 'notes', 'deadline', 'submissionDate',
+          'companyProfile', 'source', 'otherLinks', 'interviewPrep',
+          'matchScore', 'tokensUsed', 'cvDocId', 'cvDocUrl',
+          'coverDocId', 'coverDocUrl', 'jobDescription', 'updatedAt'
+        ])
+        && (!('company' in keys) || isStringMax(data.company, 200))
+        && (!('role' in keys) || isStringMax(data.role, 200))
+        && (!('location' in keys) || isStringMax(data.location, 200))
+        && (!('siteLink' in keys) || isStringMax(data.siteLink, 1000))
+        && (!('status' in keys) || isStringMax(data.status, 64))
+        && (!('cvVersion' in keys) || isStringMax(data.cvVersion, 200))
+        && (!('notes' in keys) || isStringMax(data.notes, 4000))
+        && (!('deadline' in keys) || isStringMax(data.deadline, 64))
+        && (!('submissionDate' in keys) || isStringMax(data.submissionDate, 64))
+        && (!('companyProfile' in keys) || isStringMax(data.companyProfile, 2000))
+        && (!('source' in keys) || isStringMax(data.source, 200))
+        && (!('otherLinks' in keys) || isStringMax(data.otherLinks, 1000))
+        && (!('interviewPrep' in keys) || isStringMax(data.interviewPrep, 4000))
+        && (!('matchScore' in keys) || (data.matchScore is number && data.matchScore >= 0 && data.matchScore <= 100))
+        && (!('tokensUsed' in keys) || (data.tokensUsed is number && data.tokensUsed >= 0 && data.tokensUsed <= 100000000))
+        && (!('cvDocId' in keys) || isStringMax(data.cvDocId, 256))
+        && (!('cvDocUrl' in keys) || isStringMax(data.cvDocUrl, 1000))
+        && (!('coverDocId' in keys) || isStringMax(data.coverDocId, 256))
+        && (!('coverDocUrl' in keys) || isStringMax(data.coverDocUrl, 1000))
+        && (!('jobDescription' in keys) || isStringMax(data.jobDescription, 20000))
+        && data.updatedAt is timestamp;
     }
 
     function isValidGeneratedDocument(data, docId) {
@@ -421,17 +433,10 @@ service cloud.firestore {
         allow update: if isVerifiedEmail()
           && isValidId(userId)
           && isValidId(applicationId)
-          && isValidJobApplicationUpdate(incoming())
-          && stampsUpdatedAt()
           && isOwner(userId)
-          && parentUserExistsAndOwned(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'company', 'role', 'location', 'siteLink', 'status',
-            'cvVersion', 'notes', 'deadline', 'submissionDate',
-            'companyProfile', 'source', 'otherLinks', 'interviewPrep',
-            'matchScore', 'tokensUsed', 'cvDocId', 'cvDocUrl',
-            'coverDocId', 'coverDocUrl', 'updatedAt'
-          ]);
+          && stampsUpdatedAt()
+          && isValidJobApplicationChange(incoming().diff(existing()).affectedKeys(), incoming())
+          && parentUserExistsAndOwned(userId);
 
         allow delete: if isValidId(userId) && isValidId(applicationId) && isOwner(userId) && parentUserExistsAndOwned(userId);
       }

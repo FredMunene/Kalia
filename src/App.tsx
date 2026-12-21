@@ -93,10 +93,32 @@ export default function App() {
 
   const autoProvisionedUidRef = useRef<string | null>(null);
 
+  // Deep link from the extension's "Tailor CV": /?studio=<applicationId>.
+  // Read once; applied after sign-in, then removed from the address bar.
+  const pendingStudioRef = useRef<string | null>(
+    (() => {
+      const id = new URLSearchParams(window.location.search).get("studio") || "";
+      return /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : null;
+    })()
+  );
+
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3400);
   }, []);
+
+  // Open the application studio requested by the extension once signed in.
+  useEffect(() => {
+    const id = pendingStudioRef.current;
+    if (!user || !id) return;
+    pendingStudioRef.current = null;
+    setStudioRoleId(id);
+    setStudioSubTab("studio");
+    setActiveView("applications");
+    const url = new URL(window.location.href);
+    url.searchParams.delete("studio");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }, [user]);
 
   // Warm up backend API on mount and tab visibility return
   useEffect(() => {
