@@ -97,6 +97,9 @@ let workspace: Workspace | null = null;
 let tabId: number | null = null;
 let tabUrl = "";
 let tabTitle = "";
+/** Chrome hides a tab's address until the extension may read that site. */
+let tabHidden = false;
+const ALL_SITES = ["https://*/*", "http://*/*"];
 let frames: FrameScan[] = [];
 const drafts = new Map<string, Draft>();
 let logId = newRecordId("ext");
@@ -214,11 +217,23 @@ async function refreshActiveTab() {
   tabId = tab?.id ?? null;
   tabUrl = tab?.url || "";
   tabTitle = tab?.title || "";
+  tabHidden = Boolean(tab) && !tab?.url;
   prefillLog();
 }
 
 async function inject(): Promise<boolean> {
   $("accessBox").classList.add("hidden");
+  if (tabId !== null && tabHidden) {
+    $("accessText").textContent =
+      "CareerJogger can't see this page yet. Allow it to read the page you have open when you use it (one-time, works on every job site).";
+    $("grantBtn").dataset.origin = "*";
+    $("grantBtn").textContent = "Allow on job sites";
+    $("accessBox").classList.remove("hidden");
+    $("fillStatus").textContent = "";
+    frames = [];
+    renderQuestions();
+    return false;
+  }
   if (tabId === null || !/^https?:/.test(tabUrl)) {
     $("fillStatus").textContent = "Open a job application page to use autofill.";
     frames = [];
@@ -232,6 +247,7 @@ async function inject(): Promise<boolean> {
     const origin = new URL(tabUrl).origin;
     $("accessText").textContent = `CareerJogger needs your permission to read this page on ${hostOf(tabUrl)} (to save the job or fill the form).`;
     $("grantBtn").dataset.origin = origin;
+    $("grantBtn").textContent = "Allow on this site";
     $("accessBox").classList.remove("hidden");
     $("fillStatus").textContent = "";
     frames = [];
@@ -488,6 +504,9 @@ function sameUrl(a: string, b: string): boolean {
  * immediately (no prompt) when access was already granted.
  */
 function requestSiteAccess(): Promise<boolean> {
+  // Address hidden: Chrome won't say which site this is until access is granted,
+  // so ask once for web pages in general. Still only read when you use the panel.
+  if (tabHidden) return chrome.permissions.request({ origins: ALL_SITES }).catch(() => false);
   if (!/^https?:/.test(tabUrl)) return Promise.resolve(false);
   return chrome.permissions.request({ origins: [`${new URL(tabUrl).origin}/*`] }).catch(() => false);
 }
@@ -497,12 +516,18 @@ async function saveJobFromPage(button: HTMLButtonElement, access: Promise<boolea
   button.disabled = true;
   button.textContent = "Saving…";
   try {
-    if (!/^https?:/.test(tabUrl)) {
-      banner("Open the job advert in this tab first, then click Save this job.");
+    const granted = await access;
+    if (tabHidden && granted) await refreshActiveTab();
+    if (!granted) {
+      banner(
+        tabHidden || !tabUrl
+          ? "CareerJogger needs your permission to read this page. Click Save this job again and choose Allow."
+          : `CareerJogger needs your permission to read ${hostOf(tabUrl)}. Click Save this job again and choose Allow.`
+      );
       return;
     }
-    if (!(await access)) {
-      banner(`CareerJogger needs your permission to read ${hostOf(tabUrl)}. Click Save this job again and choose Allow.`);
+    if (!/^https?:/.test(tabUrl)) {
+      banner("Open the job advert in this tab first, then click Save this job.");
       return;
     }
     if (!(await inject())) {
@@ -715,8 +740,13 @@ async function init() {
   $("grantBtn").addEventListener("click", async () => {
     const origin = $("grantBtn").dataset.origin;
     if (!origin) return;
-    const granted = await chrome.permissions.request({ origins: [`${origin}/*`] });
-    if (granted) await scan();
+    const granted = await chrome.permissions
+      .request({ origins: origin === "*" ? ALL_SITES : [`${origin}/*`] })
+      .catch(() => false);
+    if (granted) {
+      await refreshActiveTab();
+      await scan();
+    }
   });
 
   $("refreshBtn").addEventListener("click", async () => {
