@@ -42,4 +42,5 @@ button:disabled { opacity: .5; cursor: default; }
 .link { display: inline-block; margin-top: 10px; font-size: 12px; color: #0f172a; }
 .job { margin-bottom: 10px; background: #f8fafc; }
 .job.suggest { border-color: #0f172a; background: #fff; }
-.job.suggest #saveJobBtn { background: #0f172a; color: #fff; }
+.job.suggest #saveJobBtn, .job.suggest #replaceJobBtn { background: #0f172a; color: #fff; }
+#jobPicker { margin: 4px 0; }

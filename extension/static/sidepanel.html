@@ -39,17 +39,18 @@
       <div id="jobBox" class="item job">
         <div id="jobEmpty">
           <div class="item-title">Job description</div>
-          <div id="jobHint" class="item-meta">On the job advert, click Save this job. CareerJogger keeps it while you move to the application form, and uses it to tailor your answers and CV.</div>
+          <div id="jobHint" class="item-meta">On the job advert, click Save this job. It is added to your applications and used to tailor your answers and CV, even after you move to the application form.</div>
           <div class="row"><button id="saveJobBtn" class="btn-outline" type="button">Save this job</button></div>
         </div>
         <div id="jobSaved" class="hidden">
           <div class="item-meta">Saved job</div>
+          <select id="jobPicker" class="input hidden" aria-label="Switch saved job"></select>
           <div id="jobTitle" class="item-title"></div>
           <div id="jobMeta" class="item-meta"></div>
           <div class="row">
             <button id="tailorBtn" class="btn-primary" type="button">Tailor CV &amp; cover letter</button>
-            <button id="replaceJobBtn" class="btn-sm" type="button" title="Save this page as the job instead">Replace</button>
-            <button id="clearJobBtn" class="btn-sm" type="button">Clear</button>
+            <button id="replaceJobBtn" class="btn-sm" type="button" title="Save the advert on this page as another job">Save this page</button>
+            <button id="clearJobBtn" class="btn-sm" type="button" title="Remove from this panel; it stays in your applications">Remove</button>
           </div>
         </div>
       </div>

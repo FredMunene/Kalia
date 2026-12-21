@@ -117,7 +117,7 @@ export const MemoryJoggerDrawer: React.FC<MemoryJoggerDrawerProps> = ({
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
               >
-                Open Application Form
+                {isPipeline ? "Open Application Form" : "Open Job Link"}
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
             )}
@@ -327,6 +327,8 @@ export const MemoryJoggerDrawer: React.FC<MemoryJoggerDrawerProps> = ({
             </div>
           )}
 
+          {!isPipeline && <SentRecord item={record.item} />}
+
           {/* Memory Jogger Private Notes */}
           <div className="border-t border-slate-200 pt-5">
             <label className="block text-xs font-semibold text-slate-800">
@@ -420,6 +422,47 @@ export const MemoryJoggerDrawer: React.FC<MemoryJoggerDrawerProps> = ({
           </button>
         </div>
       </div>
+    </div>
+  );
+};
+
+const isHttp = (u?: string) => Boolean(u && /^https?:\/\//i.test(u));
+
+/** What this application was matched against and what was sent, read-only. */
+const SentRecord: React.FC<{ item: ApplicationLogEntry }> = ({ item }) => {
+  const rows: Array<{ label: string; text: string; href?: string }> = [];
+  if (isHttp(item.siteLink)) rows.push({ label: "Job link", text: item.siteLink, href: item.siteLink });
+  if (isHttp(item.otherLinks) && item.otherLinks !== item.siteLink)
+    rows.push({ label: "Applied on", text: item.otherLinks, href: item.otherLinks });
+  if (item.cvVersion || item.cvDocUrl)
+    rows.push({ label: "CV sent", text: item.cvVersion || "Tailored CV", href: isHttp(item.cvDocUrl) ? item.cvDocUrl : undefined });
+  if (isHttp(item.coverDocUrl)) rows.push({ label: "Cover letter", text: "Open cover letter", href: item.coverDocUrl });
+  if (rows.length === 0 && !item.jobDescription) return null;
+  return (
+    <div className="border-t border-slate-200 pt-5 space-y-2">
+      <div className="text-xs font-semibold text-slate-800">Job &amp; what you sent</div>
+      {rows.map((r) => (
+        <div key={r.label} className="grid grid-cols-[90px_1fr] gap-2 text-xs">
+          <span className="text-slate-500">{r.label}</span>
+          {r.href ? (
+            <a href={r.href} target="_blank" rel="noreferrer" className="truncate text-slate-900 underline">
+              {r.text}
+            </a>
+          ) : (
+            <span className="truncate text-slate-900">{r.text}</span>
+          )}
+        </div>
+      ))}
+      {item.jobDescription ? (
+        <details className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium text-slate-700">
+            Saved job description ({item.jobDescription.split(/\s+/).filter(Boolean).length.toLocaleString()} words)
+          </summary>
+          <p className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap text-slate-700">{item.jobDescription}</p>
+        </details>
+      ) : (
+        <p className="text-xs text-slate-500">No job description saved. Use Save this job in the extension, or paste one in the studio.</p>
+      )}
     </div>
   );
 };

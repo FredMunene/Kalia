@@ -75,11 +75,19 @@ interface SavedJob {
   text: string;
   url: string;
   savedAt: number;
-  /** Application created for this job (Tailor CV or Log), if any. */
-  appId?: string;
+  /** The application this job was saved as. */
+  appId: string;
   submitted?: boolean;
+  /** Files attached to the application form for this job. */
+  attached?: { cv?: AttachedFile; cover?: AttachedFile };
 }
-const SAVED_JOB_KEY = "cj_saved_job";
+interface AttachedFile {
+  name: string;
+  fileId: string;
+  url: string;
+}
+const SAVED_JOBS_KEY = "cj_saved_jobs";
+const ACTIVE_JOB_KEY = "cj_active_job";
 
 type BgResponse<T> = { ok: true; data: T } | { ok: false; error: string; needsReconnect?: boolean };
 
@@ -93,6 +101,8 @@ let frames: FrameScan[] = [];
 const drafts = new Map<string, Draft>();
 let logId = newRecordId("ext");
 let savedJob: SavedJob | null = null;
+/** Files attached on this tab when no job is saved; recorded by Log application. */
+let looseAttached: { cv?: AttachedFile; cover?: AttachedFile } = {};
 
 // ---------------------------------------------------------------- helpers
 async function bg<T>(msg: Record<string, unknown>): Promise<T> {
@@ -284,13 +294,14 @@ function renderUploads() {
   item.append(el("div", "item-title", `Upload fields (${slots.length})`));
   const row = el("div", "row");
   const cv = workspace.masterCv;
-  const choices: Array<{ label: string; fileId: string; raw: boolean; fileName: string; kind: "cv" | "cover" }> = [];
+  const choices: Array<{ label: string; fileId: string; raw: boolean; fileName: string; docName: string; kind: "cv" | "cover" }> = [];
   if (cv && (cv.googleDocId || cv.driveFileId)) {
     choices.push({
       label: "Master CV",
       fileId: (cv.googleDocId || cv.driveFileId)!,
       raw: !cv.googleDocId && /pdf/i.test(cv.mimeType || cv.fileName || ""),
       fileName: `${(workspace.profile.fullName || "Master_CV").replace(/\s+/g, "_")}.pdf`,
+      docName: cv.fileName || "Master CV",
       kind: "cv",
     });
   }
@@ -302,6 +313,7 @@ function renderUploads() {
       fileId: d.googleDocId!,
       raw: false,
       fileName: d.pdfFileName || "Document.pdf",
+      docName: d.title || d.pdfFileName || "Tailored document",
       kind: d.docType === "coverLetter" ? "cover" : "cv",
     });
   }
@@ -331,6 +343,11 @@ function renderUploads() {
             )) as never,
           [slot.id, c.fileName, "application/pdf", base64]
         )) as { ok: boolean; reason?: string } | null;
+        await recordAttachment(c.kind, {
+          name: c.docName.slice(0, 200),
+          fileId: c.fileId,
+          url: c.raw ? `https://drive.google.com/file/d/${c.fileId}/view` : `https://docs.google.com/document/d/${c.fileId}/edit`,
+        });
         if (res?.ok) {
           btn.textContent = "Attached";
           banner(`Attached ${c.fileName} to "${slot.label}". Check it before submitting.`, true);
@@ -352,6 +369,12 @@ function renderUploads() {
   box.append(item);
 }
 
+/** Remembers what was sent so Log application can record it on the application. */
+async function recordAttachment(kind: "cv" | "cover", file: AttachedFile) {
+  if (savedJob) await updateActiveJob({ attached: { ...(savedJob.attached || {}), [kind]: file } });
+  else looseAttached = { ...looseAttached, [kind]: file };
+}
+
 function downloadPdf(base64: string, fileName: string) {
   const bytes = Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0));
   const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
@@ -363,31 +386,54 @@ function downloadPdf(base64: string, fileName: string) {
 }
 
 // ---------------------------------------------------------------- saved job
+// Every saved job is an application in CareerJogger (status Not Applied) from
+// the moment it is saved, so nothing is lost when you move to another job.
+// The panel keeps the recent ones for this browser session to switch between.
+const MAX_SAVED_JOBS = 10;
+let savedJobs: SavedJob[] = [];
+
 async function loadSavedJob() {
-  const got = await chrome.storage.session.get(SAVED_JOB_KEY);
-  savedJob = (got[SAVED_JOB_KEY] as SavedJob | undefined) || null;
+  const got = await chrome.storage.session.get([SAVED_JOBS_KEY, ACTIVE_JOB_KEY]);
+  savedJobs = ((got[SAVED_JOBS_KEY] as SavedJob[] | undefined) || []).filter((j) => j && j.appId);
+  savedJob = savedJobs.find((j) => j.appId === got[ACTIVE_JOB_KEY]) || savedJobs[0] || null;
   renderSavedJob();
 }
 
-async function storeSavedJob(job: SavedJob | null) {
-  savedJob = job;
-  if (job) await chrome.storage.session.set({ [SAVED_JOB_KEY]: job });
-  else await chrome.storage.session.remove(SAVED_JOB_KEY);
+async function persistSavedJobs() {
+  await chrome.storage.session.set({ [SAVED_JOBS_KEY]: savedJobs, [ACTIVE_JOB_KEY]: savedJob?.appId || "" });
   renderSavedJob();
   prefillLog();
+  renderUploads();
+}
+
+/** Updates the active job (and its copy in the list). */
+async function updateActiveJob(patch: Partial<SavedJob>) {
+  if (!savedJob) return;
+  savedJob = { ...savedJob, ...patch };
+  savedJobs = savedJobs.map((j) => (j.appId === savedJob!.appId ? savedJob! : j));
+  await persistSavedJobs();
 }
 
 function renderSavedJob() {
   $("jobEmpty").classList.toggle("hidden", Boolean(savedJob));
   $("jobSaved").classList.toggle("hidden", !savedJob);
+  const picker = $<HTMLSelectElement>("jobPicker");
+  picker.classList.toggle("hidden", savedJobs.length < 2);
+  picker.replaceChildren(
+    ...savedJobs.map((j) => {
+      const o = el("option", undefined, [j.title, j.company].filter(Boolean).join(" · ").slice(0, 80) || hostOf(j.url));
+      o.value = j.appId;
+      o.selected = j.appId === savedJob?.appId;
+      return o;
+    })
+  );
   if (!savedJob) return;
-  $("jobBox").classList.remove("suggest");
   $("jobTitle").textContent = [savedJob.title, savedJob.company].filter(Boolean).join(" · ") || "Job advert";
   const words = savedJob.text.split(/\s+/).filter(Boolean).length;
-  $("jobMeta").textContent = `Saved from ${hostOf(savedJob.url) || "this page"} · ${words.toLocaleString()} words${
-    savedJob.submitted ? " · logged as submitted" : savedJob.appId ? " · in your applications" : ""
-  }`;
-  $("tailorBtn").textContent = savedJob.appId ? "Open in CareerJogger" : "Tailor CV & cover letter";
+  const sent = [savedJob.attached?.cv?.name, savedJob.attached?.cover?.name].filter(Boolean).join(", ");
+  $("jobMeta").textContent = `From ${hostOf(savedJob.url) || "this page"} · ${words.toLocaleString()} words · ${
+    savedJob.submitted ? "logged as submitted" : "saved to your applications"
+  }${sent ? ` · attached: ${sent}` : ""}`;
 }
 
 /**
@@ -407,12 +453,11 @@ async function readJobInfo(): Promise<JobInfo | null> {
   }
 }
 
-/** Highlights Save this job when the page looks like an advert rather than a form. */
+/** Highlights Save this job when the page looks like an advert not saved yet. */
 async function suggestSaveJob() {
   const box = $("jobBox");
   box.classList.remove("suggest");
-  if (savedJob && savedJob.url === tabUrl) return;
-  if (tabId === null) return;
+  if (tabId === null || savedJobs.some((j) => sameUrl(j.url, tabUrl))) return;
   let looksLikeAdvert = false;
   try {
     looksLikeAdvert = Boolean(
@@ -425,10 +470,15 @@ async function suggestSaveJob() {
   } catch {
     return;
   }
-  if (!savedJob && looksLikeAdvert) box.classList.add("suggest");
+  if (looksLikeAdvert) box.classList.add("suggest");
   $("jobHint").textContent = looksLikeAdvert
-    ? "This page looks like a job advert. Save it so your answers and CV are tailored to it, even after you move to the application form."
-    : "On the job advert, click Save this job. CareerJogger keeps it while you move to the application form, and uses it to tailor your answers and CV.";
+    ? "This page looks like a job advert. Save it to your applications so your answers and CV are tailored to it."
+    : "On the job advert, click Save this job. It is added to your applications and used to tailor your answers and CV, even after you move to the application form.";
+}
+
+function sameUrl(a: string, b: string): boolean {
+  const clean = (u: string) => u.split("#")[0].replace(/\/$/, "").toLowerCase();
+  return Boolean(a && b) && clean(a) === clean(b);
 }
 
 async function saveJobFromPage(button: HTMLButtonElement) {
@@ -442,61 +492,64 @@ async function saveJobFromPage(button: HTMLButtonElement) {
       banner("Couldn't find a job description on this page. Open the job advert itself and try again.");
       return;
     }
+    const already = savedJobs.find((j) => sameUrl(j.url, info.url));
+    if (already) {
+      savedJob = already;
+      await persistSavedJobs();
+      banner("This job is already saved.", true);
+      return;
+    }
     const host = hostOf(info.url);
-    await storeSavedJob({
-      title: info.title.replace(/\s*[|\-–—]\s*[^|\-–—]*$/, "").trim() || info.title,
+    const job: Omit<SavedJob, "appId"> = {
+      title: info.title.replace(/\s*[|\-–—]\s*[^|\-–—]*$/, "").trim() || info.title || "Job",
       company: info.company || (host ? host.split(".")[0] : ""),
       location: info.location,
       text: info.text.slice(0, 20000),
       url: info.url,
       savedAt: Date.now(),
-    });
+    };
+    // Reuse an application already tracked for this advert instead of duplicating it.
+    const existing = workspace?.apps.find((a) => a.siteLink && sameUrl(a.siteLink, info.url));
+    const appId = existing?.id || newRecordId("ext");
+    if (existing) {
+      await bg({ type: "saveJobDescription", payload: { id: appId, jobDescription: job.text } });
+    } else {
+      await bg({
+        type: "log",
+        payload: {
+          id: appId,
+          mode: "draft",
+          company: job.company,
+          role: job.title,
+          notes: "",
+          url: job.url,
+          cvVersion: "",
+          jobDescription: job.text,
+        },
+      });
+      workspace?.apps.push({ id: appId, company: job.company, role: job.title, siteLink: job.url });
+    }
+    savedJob = { ...job, appId };
+    savedJobs = [savedJob, ...savedJobs.filter((j) => j.appId !== appId)].slice(0, MAX_SAVED_JOBS);
+    await persistSavedJobs();
     banner(
-      info.text.length >= 20000
-        ? "Job saved (first 20,000 characters). It stays here while you go to the application form."
-        : "Job saved. It stays here while you go to the application form.",
+      `Saved to your applications${info.text.length >= 20000 ? " (first 20,000 characters)" : ""}. It stays here while you go to the application form.`,
       true
     );
+  } catch (err) {
+    banner((err as Error).message);
   } finally {
     button.disabled = false;
     button.textContent = original;
   }
 }
 
-async function tailorForSavedJob(button: HTMLButtonElement) {
+async function tailorForSavedJob() {
   if (!savedJob) return;
-  const original = button.textContent;
-  button.disabled = true;
-  try {
-    if (!savedJob.appId) {
-      button.textContent = "Saving…";
-      const id = newRecordId("ext");
-      await bg({
-        type: "log",
-        payload: {
-          id,
-          mode: "draft",
-          company: savedJob.company,
-          role: savedJob.title,
-          notes: "",
-          url: savedJob.url,
-          cvVersion: workspace?.masterCv?.fileName || "Master CV",
-          jobDescription: savedJob.text,
-        },
-      });
-      await storeSavedJob({ ...savedJob, appId: id });
-    }
-    const url = new URL(CONFIG.appOrigin);
-    url.searchParams.set("studio", savedJob!.appId!);
-    await chrome.tabs.create({ url: url.toString() });
-    banner("Opened in CareerJogger with this job description. Draft your tailored CV there, then come back and click Refresh to attach it.", true);
-  } catch (err) {
-    banner((err as Error).message);
-  } finally {
-    button.disabled = false;
-    button.textContent = original;
-    renderSavedJob();
-  }
+  const url = new URL(CONFIG.appOrigin);
+  url.searchParams.set("studio", savedJob.appId);
+  await chrome.tabs.create({ url: url.toString() });
+  banner("Opened in CareerJogger with this job description. Draft your tailored CV there, then come back and click Refresh to attach it.", true);
 }
 
 function prefillLog() {
@@ -681,18 +734,26 @@ async function init() {
   $("saveJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("saveJobBtn")));
   $("replaceJobBtn").addEventListener("click", () => saveJobFromPage($<HTMLButtonElement>("replaceJobBtn")));
   $("clearJobBtn").addEventListener("click", async () => {
-    await storeSavedJob(null);
-    banner("");
+    // Removes it from this panel only; the application stays in CareerJogger.
+    savedJobs = savedJobs.filter((j) => j.appId !== savedJob?.appId);
+    savedJob = savedJobs[0] || null;
+    await persistSavedJobs();
+    banner("Removed from this panel. It's still in your applications.", true);
     await suggestSaveJob();
   });
-  $("tailorBtn").addEventListener("click", () => tailorForSavedJob($<HTMLButtonElement>("tailorBtn")));
+  $("jobPicker").addEventListener("change", async () => {
+    savedJob = savedJobs.find((j) => j.appId === $<HTMLSelectElement>("jobPicker").value) || savedJob;
+    await persistSavedJobs();
+  });
+  $("tailorBtn").addEventListener("click", () => tailorForSavedJob());
 
   $("logBtn").addEventListener("click", async () => {
     const btn = $<HTMLButtonElement>("logBtn");
     btn.disabled = true;
     $("logStatus").textContent = "Saving…";
     try {
-      const reuse = savedJob?.appId && !savedJob.submitted ? savedJob.appId : null;
+      const reuse = savedJob && !savedJob.submitted ? savedJob.appId : null;
+      const sent = savedJob?.attached || looseAttached;
       const res = await bg<{ alreadyLogged: boolean; sheet: string }>({
         type: "log",
         payload: {
@@ -700,11 +761,12 @@ async function init() {
           existing: Boolean(reuse),
           jobDescription: savedJob?.text || "",
           jobUrl: savedJob?.url || "",
+          attached: sent,
           company: $<HTMLInputElement>("logCompany").value.trim(),
           role: $<HTMLInputElement>("logRole").value.trim(),
           notes: $<HTMLTextAreaElement>("logNotes").value.trim(),
           url: tabUrl,
-          cvVersion: workspace?.masterCv?.fileName || "Master CV",
+          cvVersion: sent.cv?.name || workspace?.masterCv?.fileName || "Master CV",
         },
       });
       const sheetNote =
@@ -712,7 +774,8 @@ async function init() {
       $("logStatus").textContent = res.alreadyLogged ? "Already logged." : `Logged to CareerJogger${sheetNote}.`;
       logId = newRecordId("ext");
       $<HTMLTextAreaElement>("logNotes").value = "";
-      if (savedJob) await storeSavedJob({ ...savedJob, appId: reuse || savedJob.appId, submitted: true });
+      if (savedJob && reuse) await updateActiveJob({ submitted: true });
+      looseAttached = {};
     } catch (err) {
       // Same id is kept, so retrying can't create a duplicate.
       $("logStatus").textContent = `${(err as Error).message} You can retry safely.`;
@@ -724,6 +787,8 @@ async function init() {
   $("disconnectBtn").addEventListener("click", async () => {
     await bg({ type: "disconnect" });
     savedJob = null;
+    savedJobs = [];
+    looseAttached = {};
     renderSavedJob();
     drafts.clear();
     frames = [];
@@ -733,6 +798,7 @@ async function init() {
   chrome.tabs.onActivated.addListener(async () => {
     drafts.clear();
     logId = newRecordId("ext");
+    looseAttached = {};
     await refreshActiveTab();
     if (workspace) await scan();
   });

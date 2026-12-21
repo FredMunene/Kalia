@@ -247,6 +247,20 @@ describe("facts and applications", () => {
     await assertFails(setDoc(doc(db, "users/alice/applications/a4"), application("a4", "alice", { jobDescription: 42 })));
   });
 
+  it("marks a saved job as submitted with the apply page and the files sent", async () => {
+    const db = verified("alice");
+    const ref = doc(db, "users/alice/applications/ext_saved");
+    await assertSucceeds(setDoc(ref, application("ext_saved", "alice", {
+      status: "Not Applied", siteLink: "https://jobs.example.com/123", jobDescription: "Build payments.", submissionDate: "",
+    })));
+    await assertSucceeds(updateDoc(ref, {
+      status: "Submitted", submissionDate: "2026-12-21", cvVersion: "Acme CV",
+      otherLinks: "https://apply.example.com/form", cvDocId: "1AbCdEfGhIjK", cvDocUrl: "https://docs.google.com/document/d/1AbCdEfGhIjK/edit",
+      coverDocId: "1ZyXwVuTsRqP", coverDocUrl: "https://docs.google.com/document/d/1ZyXwVuTsRqP/edit", updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(ref, { cvDocUrl: "x".repeat(1001), updatedAt: serverTimestamp() }));
+  });
+
   it("updates the job description and status on a fully populated application", async () => {
     const s = (n: number) => "x".repeat(n);
     await env.withSecurityRulesDisabled(async (ctx) => {

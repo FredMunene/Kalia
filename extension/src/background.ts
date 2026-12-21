@@ -245,6 +245,56 @@ interface LogInput {
    */
   mode?: "draft" | "submit";
   existing?: boolean;
+  /** CV / cover letter attached to the form, recorded on the application. */
+  attached?: { cv?: AttachedFile; cover?: AttachedFile };
+}
+
+interface AttachedFile {
+  name: string;
+  fileId: string;
+  url: string;
+}
+
+const DRIVE_ID = /^[A-Za-z0-9_-]{10,200}$/;
+const DRIVE_URL = /^https:\/\/(docs|drive)\.google\.com\//;
+
+/** cvDocId/cvDocUrl/coverDoc* fields for the files that were attached. */
+function attachmentFields(attached: LogInput["attached"]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [kind, prefix] of [["cv", "cvDoc"], ["cover", "coverDoc"]] as const) {
+    const f = attached?.[kind];
+    if (f && typeof f.fileId === "string" && DRIVE_ID.test(f.fileId) && typeof f.url === "string" && DRIVE_URL.test(f.url)) {
+      out[`${prefix}Id`] = f.fileId;
+      out[`${prefix}Url`] = f.url.slice(0, 1000);
+    }
+  }
+  return out;
+}
+
+/** Stores a job description on an application that already exists. */
+async function saveJobDescription(input: { id: string; jobDescription: string }) {
+  const auth = await getAuth();
+  if (!auth) throw new NeedsReconnectError("Connect CareerJogger to your account first.");
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(input.id) || typeof input.jobDescription !== "string") throw new Error("Invalid request.");
+  const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: `${DOC_PATH_PREFIX}/users/${auth.uid}/applications/${input.id}`,
+            fields: encodeFields({ jobDescription: input.jobDescription.slice(0, 20000) }),
+          },
+          updateMask: { fieldPaths: ["jobDescription"] },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`Couldn't save the job description (${res.status}).`);
+  return { ok: true };
 }
 
 /** Marks an application created by Tailor CV as submitted. */
@@ -258,6 +308,9 @@ async function markSubmitted(uid: string, input: LogInput, today: string) {
   if (input.company) fields.company = input.company.slice(0, 200);
   if (input.role) fields.role = input.role.slice(0, 200);
   if (typeof input.jobDescription === "string" && input.jobDescription) fields.jobDescription = input.jobDescription.slice(0, 20000);
+  // The record's main link is the advert; keep the page the form was submitted on too.
+  if (/^https?:\/\//.test(input.url) && input.url !== input.jobUrl) fields.otherLinks = input.url.slice(0, 1000);
+  Object.assign(fields, attachmentFields(input.attached));
   const res = await authedFetch(`${FIRESTORE_ROOT}:commit`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -280,7 +333,8 @@ async function markSubmitted(uid: string, input: LogInput, today: string) {
 async function logApplication(input: LogInput) {
   const auth = await getAuth();
   if (!auth) throw new NeedsReconnectError("Connect CareerJogger to your account first.");
-  if (!/^ext_[a-f0-9]{24}$/.test(input.id)) throw new Error("Invalid record id.");
+  // New records use extension ids; a saved job may point at any existing application.
+  if (!(input.existing ? /^[A-Za-z0-9_-]{1,128}$/ : /^ext_[a-f0-9]{24}$/).test(input.id)) throw new Error("Invalid record id.");
   const today = new Date().toISOString().slice(0, 10);
   const isDraft = input.mode === "draft";
   // If the user deleted that application in the web app, log a new one below.
@@ -320,6 +374,7 @@ async function logApplication(input: LogInput) {
     ...(typeof input.jobDescription === "string" && input.jobDescription
       ? { jobDescription: input.jobDescription.slice(0, 20000) }
       : {}),
+    ...attachmentFields(input.attached),
   };
   if (typeof input.jobUrl === "string" && /^https?:\/\//.test(input.jobUrl) && input.jobUrl !== input.url) {
     record.otherLinks = input.jobUrl.slice(0, 1000);
@@ -457,6 +512,7 @@ type PanelMessage =
   | { type: "cachedWorkspace" }
   | { type: "draft"; payload: unknown }
   | { type: "log"; payload: LogInput }
+  | { type: "saveJobDescription"; payload: { id: string; jobDescription: string } }
   | { type: "exportPdf"; fileId: string; isRawPdf: boolean };
 
 async function status() {
@@ -481,6 +537,8 @@ async function handlePanel(msg: PanelMessage): Promise<unknown> {
       return apiPost("/api/ai/draft-answers", msg.payload);
     case "log":
       return logApplication(msg.payload);
+    case "saveJobDescription":
+      return saveJobDescription(msg.payload);
     case "exportPdf":
       return exportPdf(msg.fileId, msg.isRawPdf);
     default:
